@@ -33,7 +33,7 @@ pub fn volumes() -> anyhow::Result<Vec<lattice_cashew::SerializedVolume>> {
         chain_path: vec!["Nexus".into()],
     };
     let tx = Transaction {
-        signatures: BTreeMap::new(),
+        signatures: BTreeMap::new(), byte_string_keys: Default::default(),
         body: Header::new(body).unwrap(),
     };
     let source = BTreeMap::<String, Vec<u8>>::new();
