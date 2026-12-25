@@ -34,6 +34,7 @@ pub struct Topology {
     pub public_read: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_address: Option<String>,
+    /// This and the next are accepted and ignored: no limit is per client.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_read_rate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

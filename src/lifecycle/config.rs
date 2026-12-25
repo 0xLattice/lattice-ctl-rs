@@ -212,8 +212,6 @@ pub fn build(layout: &Layout, topology: &Topology, listen_host: IpAddr) -> Resul
     }
     let mut rates = serde_json::Map::new();
     for (k, v) in [
-        ("general", topology.public_read_rate),
-        ("expensive", topology.public_read_expensive_rate),
         ("listener", topology.public_read_max_rate),
         ("submit", topology.public_submit_rate),
     ] {
