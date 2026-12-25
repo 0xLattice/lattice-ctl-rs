@@ -3,7 +3,6 @@ pub mod keys;
 pub mod rpc;
 pub mod transaction;
 
-pub mod bootstrap;
 #[cfg(unix)]
 pub mod lifecycle;
 pub mod topology;

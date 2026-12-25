@@ -1,5 +1,5 @@
 use super::files::{self, Layout};
-use crate::topology::{NEXUS_GENESIS, Topology};
+use crate::topology::Topology;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -152,7 +152,7 @@ pub fn build(layout: &Layout, topology: &Topology, listen_host: IpAddr) -> Resul
         .map(|rows| rows.iter().map(|p| peer(p)).collect::<Result<Vec<_>>>())
         .transpose()?
         .unwrap_or_default();
-    let mut value = json!({"directory":layout.root.join("chains/Nexus"),"identityKey":layout.identity(),"genesisCid":NEXUS_GENESIS,"bootstrapFiles":[layout.root.join("genesis.json")],
+    let mut value = json!({"directory":layout.root.join("chains/Nexus"),"identityKey":layout.identity(),
         "listen":std::net::SocketAddr::new(listen_host,topology.listen).to_string(),"rpc":format!("127.0.0.1:{}",topology.rpc),"cookieFile":layout.cookie(),"seeds":seeds,"seedPeers":if configured.is_none(){defaults(false)}else{vec![]},"fixedSeedPeers":if configured.is_none(){defaults(true)}else{vec![]},"allowedOrigins":topology.rpc_allowed_origins.clone().unwrap_or_default()});
     for (k, v) in hosted.as_object().unwrap() {
         value[k] = v.clone();

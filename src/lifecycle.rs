@@ -82,16 +82,6 @@ pub fn init_with_peers(
         }
     }
     let public_key = files::identity(&layout, true)?;
-    let genesis = serde_json::to_vec(&crate::bootstrap::volumes()?)?;
-    let path = layout.root.join("genesis.json");
-    if path.exists() {
-        ensure!(
-            files::read(&path, 16 * 1024 * 1024)? == genesis,
-            "existing genesis differs from canonical bootstrap"
-        );
-    } else {
-        files::write(&path, &genesis, true)?;
-    }
     files::write(
         &layout.root.join("lattice.json"),
         &serde_json::to_vec_pretty(&topology)?,
