@@ -1,20 +1,15 @@
 use anyhow::Result;
-#[cfg(unix)]
 use anyhow::{Context, ensure};
 use lattice_sdk::transactions::SigningAccount;
-#[cfg(unix)]
 use rand_core::RngCore;
-#[cfg(unix)]
 use serde::Deserialize;
 use serde::Serialize;
 use std::path::Path;
-#[cfg(unix)]
 use std::{
     fs::OpenOptions,
     io::{Read, Write},
 };
 
-#[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct KeyFile {
@@ -36,9 +31,7 @@ impl From<&SigningAccount> for PublicKeyInfo {
         }
     }
 }
-#[cfg(unix)]
 pub fn generate(path: &Path) -> Result<PublicKeyInfo> {
-    use std::os::unix::fs::OpenOptionsExt;
     let mut seed = [0; 32];
     rand_core::OsRng.fill_bytes(&mut seed);
     let account = SigningAccount::from_private_key(&seed)?;
@@ -48,10 +41,13 @@ pub fn generate(path: &Path) -> Result<PublicKeyInfo> {
         public_key: account.public_key().into(),
     };
     let bytes = serde_json::to_vec_pretty(&file)?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    // On Windows the file takes its folder's access, which in a user's
+    // profile is that user's alone.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut output = options
         .open(path)
         .context("creating private key file (existing files are never overwritten)")?;
     output.write_all(&bytes)?;
@@ -59,25 +55,18 @@ pub fn generate(path: &Path) -> Result<PublicKeyInfo> {
     output.sync_all()?;
     Ok(PublicKeyInfo::from(&account))
 }
-#[cfg(not(unix))]
-pub fn generate(_: &Path) -> Result<PublicKeyInfo> {
-    anyhow::bail!(
-        "private key creation requires Unix permissions; Windows ACL support is not implemented"
-    )
-}
 
-#[cfg(unix)]
 pub fn load(path: &Path) -> Result<SigningAccount> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .context("opening private key file")?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    let file = options.open(path).context("opening private key file")?;
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "key must be a regular file");
+    #[cfg(unix)]
     ensure!(
-        meta.permissions().mode() & 0o077 == 0,
+        std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 == 0,
         "key file is group/other-readable; chmod 600 it"
     );
     let mut bytes = Vec::new();
@@ -98,10 +87,4 @@ pub fn load(path: &Path) -> Result<SigningAccount> {
         "address does not match publicKey"
     );
     Ok(account)
-}
-#[cfg(not(unix))]
-pub fn load(_: &Path) -> Result<SigningAccount> {
-    anyhow::bail!(
-        "private key loading requires Unix permissions; Windows ACL support is not implemented"
-    )
 }
