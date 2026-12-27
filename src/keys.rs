@@ -41,14 +41,7 @@ pub fn generate(path: &Path) -> Result<PublicKeyInfo> {
         public_key: account.public_key().into(),
     };
     let bytes = serde_json::to_vec_pretty(&file)?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    // On Windows the file takes its folder's access, which in a user's
-    // profile is that user's alone.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut output = options
-        .open(path)
+    let mut output = lattice_node::private_file::create(path)
         .context("creating private key file (existing files are never overwritten)")?;
     output.write_all(&bytes)?;
     output.write_all(b"\n")?;
