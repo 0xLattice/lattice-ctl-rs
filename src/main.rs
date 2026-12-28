@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use lattice_ctl::{
     child, keys, mining,
-    node::{OPERATOR, Target},
+    node::{OPERATOR, Target, scoped, segment},
     operate, service,
     transaction::{self, ActionPlan},
     tree,
@@ -104,6 +104,11 @@ enum Command {
         #[command(subcommand)]
         command: ChildCommand,
     },
+    /// WASM policy modules.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
     /// Mine the node's chains.
     Mine {
         #[command(subcommand)]
@@ -164,6 +169,18 @@ enum ConfigCommand {
     Unset {
         #[arg(required = true)]
         keys: Vec<String>,
+    },
+}
+#[derive(Subcommand)]
+enum PolicyCommand {
+    /// Print a module's CID, as a spec's wasmPolicies names it.
+    Cid {
+        file: PathBuf,
+        /// Print the whole entry for the spec, once the module is checked.
+        #[arg(long)]
+        entry: bool,
+        #[arg(long, default_value = "transaction", value_parser = ["transaction", "action"])]
+        scope: String,
     },
 }
 #[derive(Subcommand)]
@@ -388,7 +405,8 @@ impl From<TxCommand> for ActionPlan {
     }
 }
 fn output(value: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    let text = serde_json::to_string_pretty(value)?;
+    println!("{}", tree::printable_json(&text));
     Ok(())
 }
 fn json_file(path: &PathBuf) -> Result<Value> {
@@ -398,7 +416,7 @@ fn json_file(path: &PathBuf) -> Result<Value> {
 #[tokio::main]
 async fn main() {
     if let Err(error) = run(Cli::parse()).await {
-        eprintln!("error: {error:#}");
+        eprintln!("error: {}", tree::printable(&format!("{error:#}")));
         std::process::exit(1);
     }
 }
@@ -422,7 +440,7 @@ async fn run(cli: Cli) -> Result<()> {
                 "{}",
                 match target.running().await? {
                     None => "not running",
-                    Some(rpc) if rpc.stop().await? => "stopped",
+                    Some(rpc) if rpc.stop(&target).await? => "stopped",
                     Some(_) => "stopped; whatever runs the node started it again",
                 }
             );
@@ -451,7 +469,7 @@ async fn run(cli: Cli) -> Result<()> {
             let text = std::fs::read_to_string(&log).with_context(|| log.display().to_string())?;
             let lines: Vec<_> = text.lines().collect();
             for line in &lines[lines.len().saturating_sub(tail)..] {
-                println!("{line}");
+                println!("{}", tree::printable(line));
             }
             Ok(())
         }
@@ -460,7 +478,8 @@ async fn run(cli: Cli) -> Result<()> {
             let rpc = running.context(
                 "the node is not running; its log is where whatever ran it put it (journalctl -u lattice-tree, say)",
             )?;
-            print!("{}", rpc.text(&format!("/logs?tail={tail}")).await?);
+            let text = rpc.text(&format!("/logs?tail={tail}")).await?;
+            print!("{}", tree::printable(&text));
             Ok(())
         }
         Command::Config { command } => config(&target, command).await,
@@ -472,6 +491,16 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Tokens { command } => tokens(&target, command).await,
         Command::Pins { command } => pins(&target, command).await,
         Command::Child { command } => children(&target, command).await,
+        Command::Policy {
+            command: PolicyCommand::Cid { file, entry, scope },
+        } => {
+            let policy = child::policy(&file, &scope, entry)?;
+            if entry {
+                return output(&policy);
+            }
+            println!("{}", policy.module_cid);
+            Ok(())
+        }
         Command::Mine { command } => mine(target, command).await,
         Command::Key { command } => match command {
             KeyCommand::Generate { out } => output(&keys::generate(&out)?),
@@ -480,15 +509,19 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Tx { options, command } => sign(&target, &cli.chain, options, command).await,
         Command::Rpc { path, method, body } => {
             let body = body.as_ref().map(json_file).transpose()?;
-            let path = match cli.chain.as_str() {
-                NEXUS => path,
-                chain => {
-                    let join = if path.contains('?') { '&' } else { '?' };
-                    format!("{path}{join}chainPath={chain}")
-                }
-            };
+            let path = scoped(&path, &cli.chain);
             let rpc = target.must_run().await?;
-            output(&rpc.send(method.parse()?, &path, body.as_ref()).await?)
+            let method: Method = method.parse()?;
+            let answer = rpc.exchange(method.clone(), &path, body.as_ref(), None);
+            let bytes = answer.await?.body(&method, &path)?;
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => output(&value),
+                // The logs or the metrics, say.
+                Err(_) => {
+                    print!("{}", tree::printable(&String::from_utf8_lossy(&bytes)));
+                    Ok(())
+                }
+            }
         }
         Command::EmitSystemd { binary } => {
             MergedConfig::load(&layout.root)?;
@@ -515,7 +548,7 @@ async fn config(target: &Target, command: ConfigCommand) -> Result<()> {
                 None => {
                     let config = target.config().await?;
                     for note in tree::notes(&config["status"]) {
-                        eprintln!("{note}");
+                        eprintln!("{}", tree::printable(&note));
                     }
                     config["spec"].clone()
                 }
@@ -563,6 +596,10 @@ async fn tokens(target: &Target, command: TokensCommand) -> Result<()> {
             };
             let made = rpc.send(Method::POST, "/tokens", Some(&wanted)).await?;
             let token = made["token"].as_str().context("the node gave no token")?;
+            ensure!(
+                token.bytes().all(|b| b.is_ascii_graphic()),
+                "the node gave no token"
+            );
             match out {
                 None => println!("{token}"),
                 Some(out) => {
@@ -578,8 +615,12 @@ async fn tokens(target: &Target, command: TokensCommand) -> Result<()> {
             Ok(())
         }
         TokensCommand::Revoke { name } => {
-            rpc.send(Method::DELETE, &format!("/tokens/{name}"), None)
-                .await?;
+            rpc.send(
+                Method::DELETE,
+                &format!("/tokens/{}", segment(&name)?),
+                None,
+            )
+            .await?;
             println!("revoked {name}");
             Ok(())
         }
@@ -591,7 +632,7 @@ async fn pins(target: &Target, command: PinsCommand) -> Result<()> {
         PinsCommand::List => output(&rpc.get("/pins").await?["pins"]),
         PinsCommand::Add { cid, fetch } => {
             let body = match fetch {
-                true => rpc.get(&format!("/fetch/{cid}")).await?,
+                true => rpc.get(&format!("/fetch/{}", segment(&cid)?)).await?,
                 false => json!({"cid": cid}),
             };
             rpc.send(Method::POST, "/pins", Some(&body)).await?;
@@ -599,7 +640,7 @@ async fn pins(target: &Target, command: PinsCommand) -> Result<()> {
             Ok(())
         }
         PinsCommand::Remove { cid } => {
-            rpc.send(Method::DELETE, &format!("/pins/{cid}"), None)
+            rpc.send(Method::DELETE, &format!("/pins/{}", segment(&cid)?), None)
                 .await?;
             println!("unpinned {cid}");
             Ok(())
@@ -655,7 +696,7 @@ async fn children(target: &Target, command: ChildCommand) -> Result<()> {
             return child::commit(target, options).await;
         }
     };
-    println!("{line}");
+    println!("{}", tree::printable(&line));
     Ok(())
 }
 async fn mine(target: Target, command: MineCommand) -> Result<()> {
@@ -712,6 +753,6 @@ async fn sign(target: &Target, chain: &str, options: TxOptions, command: TxComma
     let sent = transaction::submit(asked()?, &signatures, &body).await?;
     output(
         &json!({"transactionCID": sent["transactionCID"], "mempoolCount": sent["mempoolCount"],
-        "chainPath": body.chain_path, "signer": signer.address(), "nonce": nonce.to_string()}),
+        "chainPath": body.chain_path, "signer": signer.address(), "nonce": nonce.to_string(), "fee": fee.to_string()}),
     )
 }

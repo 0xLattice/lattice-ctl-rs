@@ -6,6 +6,7 @@ pub struct ProcessIdentity {
     pub birth: String,
     pub executable: String,
 }
+/// A process of this user's, None where there is none.
 pub fn inspect(pid: i32) -> Result<Option<ProcessIdentity>> {
     ensure!(pid > 1, "refusing non-process PID");
     platform(pid)
@@ -27,7 +28,9 @@ fn platform(pid: i32) -> Result<Option<ProcessIdentity>> {
     };
     if read == 0 {
         let error = std::io::Error::last_os_error();
-        if [Some(libc::ESRCH), Some(libc::ENOENT)].contains(&error.raw_os_error()) {
+        if [Some(libc::ESRCH), Some(libc::ENOENT), Some(libc::EPERM)]
+            .contains(&error.raw_os_error())
+        {
             return Ok(None);
         }
         return Err(error.into());
@@ -37,10 +40,9 @@ fn platform(pid: i32) -> Result<Option<ProcessIdentity>> {
     if info.pbi_status == 5 {
         return Ok(None);
     } // Darwin SZOMB.
-    ensure!(
-        info.pbi_uid == unsafe { libc::geteuid() },
-        "process is owned by another user"
-    );
+    if info.pbi_uid != unsafe { libc::geteuid() } {
+        return Ok(None);
+    }
     let mut bytes = [0u8; 4096];
     let count = unsafe { libc::proc_pidpath(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
     ensure!(count > 0, "cannot determine process executable");
@@ -69,10 +71,9 @@ fn platform(pid: i32) -> Result<Option<ProcessIdentity>> {
         return Ok(None);
     }
     use std::os::unix::fs::MetadataExt;
-    ensure!(
-        std::fs::metadata(&path)?.uid() == unsafe { libc::geteuid() },
-        "process is owned by another user"
-    );
+    if std::fs::metadata(&path)?.uid() != unsafe { libc::geteuid() } {
+        return Ok(None);
+    }
     let executable = std::fs::read_link(format!("{path}/exe"))?
         .to_string_lossy()
         .into_owned();

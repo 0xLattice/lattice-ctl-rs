@@ -2,7 +2,7 @@
 """Runs the real tool and real nodes, on this machine alone: a host from init
 to wipe, the node behind something that starts it again, another machine's
 token, child chains and mining. Usage: host-integration.py [NODE_BINARY]"""
-import json, os, pathlib, signal, socket, subprocess, sys, tempfile, threading, time
+import http.server, json, os, pathlib, signal, socket, subprocess, sys, tempfile, threading, time
 HERE = pathlib.Path(__file__).resolve().parents[1]
 CTL = HERE/'target/debug/lattice'
 NODE = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else HERE.parent/'lattice-node-rs/target/debug/lattice-node').resolve()
@@ -12,6 +12,16 @@ def ports(count):
     found = [s.getsockname()[1] for s in held]
     for s in held: s.close()
     return found
+# Whatever a proxy the environment names were asked for would fail.
+os.environ.update({name: 'http://127.0.0.1:9' for name in ('http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY')})
+class Greedy(http.server.BaseHTTPRequestHandler):
+    """A node that names a fee as high as an account may hold, and steers a terminal."""
+    asked = []
+    def log_message(self, *_): pass
+    def do_POST(self): self.asked.append(self.path); self.do_GET()
+    def do_GET(self):
+        body = b'log \x1b[2J' if self.path.startswith('/logs') else json.dumps({'nonce': '0', 'minRelayFee': 9*10**18, 'transactions': [], 'x': '\x9b2J'}, ensure_ascii=False).encode()
+        self.send_response(200); self.end_headers(); self.wfile.write(body)
 class Host:
     """A root, and something that runs its node as a service manager would."""
     def __init__(self, root): self.root, self.exits, self.process, self.thread = root, [], None, None
@@ -46,6 +56,13 @@ def main():
         assert 'peer x for Nexus' in host.lattice('config', 'set', 'peers.Nexus=["x"]', ok=False)
         assert host.json('config', 'get', '--fragment', 'operator') == {'webSocket': 0, 'minRelayFee': 2}, 'a refused change wrote nothing'
         host.lattice('child', 'create', 'Nexus/Early', '--block-time', 1000)
+        # At once: each waits for the other's lock, and none is lost.
+        many = [subprocess.Popen([CTL, '--root', root, 'child', 'host', f'Nexus/M{i}'], stdout=subprocess.DEVNULL) for i in range(12)]
+        assert not any(p.wait(60) for p in many)
+        assert {f'Nexus/M{i}' for i in range(12)} < set(host.json('config', 'get', 'hostedChains'))
+        for i in range(12): host.lattice('child', 'unhost', f'Nexus/M{i}')
+        (root/'broken.json').write_text('x')
+        host.lattice('config', 'set', f'operatorListen=127.0.0.1:{operator}', 'operatorTokens=broken.json', ok=False)
         assert 'not running' in host.lattice('status') and 'not running' in host.lattice('down')
         host.lattice('restart', ok=False)
         host.up()
@@ -78,9 +95,17 @@ def main():
             away.lattice(*there, 'config', 'set', 'announceLifetime=60', root=False)
             assert json.loads(away.lattice(*there, 'config', 'get', 'announceLifetime', root=False)) == 60
             assert 'in the clear' in away.lattice('--node', 'http://8.8.8.8:1', '--token-file', token, 'status', root=False, ok=False)
+            greedy = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Greedy); threading.Thread(target=greedy.serve_forever, daemon=True).start()
+            away.lattice('key', 'generate', '--out', base/'spare', root=False); there2 = ['--node', f'http://127.0.0.1:{greedy.server_port}', '--token-file', token]
+            assert '--fee' in away.lattice(*there2, 'tx', '--key', base/'spare', 'send', '--to', 'x', '--amount', 1, root=False, ok=False) and not Greedy.asked
+            for said in (away.lattice(*there2, 'logs', root=False), away.lattice(*there2, 'rpc', '/x', root=False)): assert '\x1b' not in said and '\x9b' not in said
+            assert 'lattice' in host.lattice('rpc', '/metrics')
             # Mining here and there; settings read again; a restart outlived.
             address = host.json('key', 'generate', '--out', base/'wallet')['address']
             (root/'miner.json').write_text(json.dumps({'batchSize': 1000, 'minBlockIntervalSeconds': 1}))
+            # What another run, user or tool left there.
+            for left in ('', '{"pid":1', json.dumps({'pid': 1+os.getppid(), 'birth': '1:1', 'executable': '/x'}), '1 launchd'):
+                (root/'run/mine.pid').write_text(left); assert 'not running' in host.lattice('mine', 'stop')
             started = host.json('mine', 'start'); host.lattice('mine', 'start', ok=False)
             assert host.json('mine', 'status')['running']
             until = time.time()+60
@@ -104,7 +129,7 @@ def main():
             # A child's block carried by its parent's: cut short, across a restart, with what was signed.
             # The miner is one that does not host the child: one that does carries its own block of it.
             other.lattice('init', '--listen', listen2, '--rpc-port', rpc2, '--peer', made['peerString'].replace('<this-host>', '127.0.0.1'))
-            (other.root/'miner.json').write_text(json.dumps({'batchSize': 1000})); other.up()
+            (other.root/'miner.json').write_text(json.dumps({'batchSize': 1000})); other.lattice('config', 'set', 'webSocket=0'); other.up()
             until = time.time()+60
             while height(other) != height(host): assert time.time() < until, other.lattice('status'); time.sleep(.2)
             journal = root/'run/child-Nexus%2FAlpha.json'

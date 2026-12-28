@@ -28,11 +28,14 @@ A command is for the node under `--root` (by default this directory). It asks
 the node's own API, with the cookie under the root. Where that node does not
 run, `config`, `apply`, `child create`, `child host`, `child unhost` and `wipe`
 change its files instead, under its storage lock, and it reads them when it
-starts. The other commands need it to run.
+starts. `status`, `config get`, `down` and `mine` work without it too; the
+other commands need it to run.
 
 `--node URL --token-file FILE` is for a node on another machine: its operator
 listener (`operatorListen`), and a token from `lattice tokens create`. A token
-is sent over plain HTTP only to this machine or a private address.
+is sent over plain HTTP only to this machine or a private address, never by a
+proxy the environment names. A name over plain HTTP is refused, since it may
+be anywhere: give the address, or use https.
 
 ## Operating it
 
@@ -46,6 +49,7 @@ is sent over plain HTTP only to this machine or a private address.
 | `pins list`, `add CID [--fetch]`, `remove CID` | content the node keeps for you |
 | `child create`, `host`, `unhost PATH` | child chains; hosting applies at once |
 | `down`, `restart`, `wipe` | each waits until it is done |
+| `policy cid FILE [--entry]` | how a chain's spec names a WASM policy module |
 | `rpc PATH [--method M] [--body FILE]` | anything else the API has |
 
 The settings are described in the node's `docs/CONFIGURATION.md`.
@@ -74,13 +78,15 @@ the background (not on Windows), and `mine status` says whether it runs.
 never overwrites one. `tx` signs with `--key FILE`: `send`, `deposit`,
 `receipt`, `withdraw` and `commit-child`. The nonce and the fee are asked of
 the node, unless `--nonce` and `--fee` give them; it is refused to pick a nonce
-while the signer has a transaction waiting. `--dry-run` prints what would be
+while the signer has a transaction waiting, and to pay more than 1000 because
+the node says so. `--dry-run` prints what would be
 sent. The answer has to be for the very transaction that was signed.
 
 `child commit PATH --key FILE` builds a child's next block and pays the
 parent's miners to carry it, until it is weighed. What was signed is kept in
 `run/`, so that one cut short goes on with the same transaction. A miner that
-hosts the child itself carries its own block of it instead.
+hosts the child itself carries its own block of it instead. After ten commits
+in one run it stops.
 
 ## Checks
 

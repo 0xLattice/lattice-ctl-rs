@@ -6,7 +6,7 @@ use lattice_mining::{
     Coordinator, CoordinatorOptions, CpuWorker, Cycle, HttpNodeClient, NodeClient, ProcessWorker,
     Worker, template_request,
 };
-use lattice_node::config::{FILE_NAME, RETIRED_MINING_KEY, write_durably, write_private};
+use lattice_node::config::{FILE_NAME, RETIRED_MINING_KEY, write_durably};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -168,7 +168,7 @@ impl Settings {
     }
 }
 fn event(value: Value) -> Result<()> {
-    println!("{value}");
+    println!("{}", crate::tree::printable_json(&value.to_string()));
     std::io::stdout().flush()?;
     Ok(())
 }
@@ -290,6 +290,23 @@ fn owner(root: &std::path::Path) -> Result<Option<File>> {
         Err(error) => Err(error.into()),
     }
 }
+/// A miner the Swift tool runs: it holds no lock, and records `PID lattice`.
+#[cfg(unix)]
+fn refuse_another(root: &std::path::Path) -> Result<()> {
+    let text = std::fs::read_to_string(record(root)).unwrap_or_default();
+    let mut words = text.split_whitespace();
+    let (Some(Ok(pid)), Some(name)) = (words.next().map(str::parse), words.next()) else {
+        return Ok(());
+    };
+    let runs = pid > 1
+        && crate::process::inspect(pid)?
+            .is_some_and(|own| own.executable.rsplit('/').next() == Some(name));
+    ensure!(
+        !runs,
+        "this root is mined for already, by process {pid} of another lattice: stop it with that"
+    );
+    Ok(())
+}
 fn record(root: &std::path::Path) -> PathBuf {
     root.join("run/mine.pid")
 }
@@ -300,8 +317,10 @@ pub async fn run(options: Options, once: bool) -> Result<()> {
     Settings::read(&options)?;
     let _owner = owner(&root)?.context("this root is mined for already")?;
     #[cfg(unix)]
+    refuse_another(&root)?;
+    #[cfg(unix)]
     if let Some(own) = crate::process::inspect(std::process::id() as i32)? {
-        write_private(&record(&root), &serde_json::to_vec(&own)?)?;
+        lattice_node::config::write_private(&record(&root), &serde_json::to_vec(&own)?)?;
     }
     let cancel = CancellationToken::new();
     let stopped = cancel.clone();
@@ -335,7 +354,10 @@ mod background {
         let Ok(bytes) = std::fs::read(record(root)) else {
             return Ok(None);
         };
-        let identity = serde_json::from_slice(&bytes)?;
+        // Cut short, or another tool's.
+        let Ok(identity) = serde_json::from_slice(&bytes) else {
+            return Ok(None);
+        };
         Ok(matches(&identity)?.then_some(identity))
     }
     /// The loop as a process of its own, its output in `log/mine.log`.
@@ -343,6 +365,7 @@ mod background {
         let root = options.root();
         Settings::read(options)?;
         ensure!(owner(root)?.is_some(), "this root is mined for already");
+        refuse_another(root)?;
         std::fs::create_dir_all(root.join("log"))?;
         let log = root.join("log/mine.log");
         let output = std::fs::OpenOptions::new()
@@ -370,7 +393,7 @@ mod background {
         let pid = child.id() as i32;
         let until = Instant::now() + Duration::from_secs(10);
         // Once it names itself it holds the root.
-        while running(root)?.is_none_or(|own| own.pid != pid) {
+        while !matches!(running(root), Ok(Some(own)) if own.pid == pid) {
             let ended = child.try_wait()?.is_some();
             if ended || Instant::now() > until {
                 let _ = child.kill();
@@ -383,6 +406,7 @@ mod background {
     /// It ends its round; one that does not is ended.
     pub async fn stop(root: &std::path::Path) -> Result<bool> {
         let Some(own) = running(root)? else {
+            refuse_another(root)?;
             return Ok(false);
         };
         signal(&own, libc::SIGTERM)?;

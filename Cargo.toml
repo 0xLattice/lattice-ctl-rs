@@ -25,6 +25,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "signal", "time", "io-util", "sync"] }
 tokio-util = "0.7"
 url = "2"
+lattice-wasm = { path = "../lattice-rs/crates/lattice-wasm" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 [dev-dependencies]

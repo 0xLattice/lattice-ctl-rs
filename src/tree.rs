@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use lattice_node::{
     config::{FILE_NAME, Layout, MergedConfig, NEXUS, write_durably},
     identity::load_or_create,
-    runtime::lifecycle::{perform_requested_wipe, request_wipe},
+    runtime::lifecycle::wipe_stopped,
 };
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -85,8 +85,7 @@ pub async fn wipe(target: &Target) -> Result<()> {
     }
     let layout = &target.layout;
     MergedConfig::load(&layout.root)?;
-    request_wipe(layout)?;
-    perform_requested_wipe(layout)
+    wipe_stopped(layout)
 }
 
 /// What the node says of each chain it hosts, and of its settings.
@@ -191,8 +190,16 @@ fn names(value: &Value) -> Option<String> {
     (!names.is_empty()).then(|| names.join(", "))
 }
 /// A node may be anyone's; its words do not steer the terminal.
-fn printable(text: &str) -> String {
-    text.replace(|c: char| c.is_control(), "?")
+pub fn printable(text: &str) -> String {
+    text.replace(|c: char| c.is_control() && !"\n\t".contains(c), "?")
+}
+/// JSON to print: what it leaves of the control characters is escaped too.
+pub fn printable_json(text: &str) -> String {
+    let coded = |c: char| match c {
+        '\u{7f}'..='\u{9f}' => format!("\\u{:04x}", c as u32),
+        c => c.to_string(),
+    };
+    text.chars().map(coded).collect()
 }
 /// Fails where `chain` is wanted and does not run.
 pub fn report(config: &Value, chain: Option<&str>) -> Result<()> {
@@ -220,5 +227,7 @@ mod tests {
         let table = table(&status);
         assert!(table.contains("height=18446744073709551615"));
         assert!(!table.contains('\u{1b}'));
+        let json = json!("a\u{9b}2J\u{1b}b").to_string();
+        assert_eq!(printable_json(&json), r#""a\u009b2J\u001bb""#);
     }
 }

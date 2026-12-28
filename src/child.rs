@@ -94,6 +94,29 @@ pub async fn unhost(target: &Target, path: &str) -> Result<String> {
         format!("{path}: no longer hosted; the node lets go of its data")
     })
 }
+/// How a spec names a module; `checked` as the node will.
+pub fn policy(file: &Path, scope: &str, checked: bool) -> Result<WasmPolicyRef> {
+    let module = WasmPolicyModule { bytes: read(file)? };
+    let scope: PolicyScope = serde_json::from_value(scope.into())?;
+    let policy = WasmPolicyRef {
+        module_cid: content_id(&module)?,
+        source_cid: None,
+        abi_version: lattice_wasm::WasmPolicy::ABI_VERSION,
+        scope,
+        entrypoint: scope.default_entrypoint().into(),
+    };
+    if checked {
+        lattice_wasm::WasmPolicy::new(&module.bytes, policy.abi_version, &policy.entrypoint)
+            .with_context(|| {
+                format!(
+                    "{} is not a module for {}",
+                    file.display(),
+                    policy.entrypoint
+                )
+            })?;
+    }
+    Ok(policy)
+}
 /// The node checks it all; this puts it together.
 pub async fn create(target: &Target, options: Create) -> Result<bool> {
     use base64::Engine;
@@ -198,8 +221,10 @@ pub struct Commit {
     pub poll_ms: u64,
     pub timeout_seconds: Option<u64>,
 }
+/// In one run: the node says when another is needed, and each pays a fee.
+const MOST_SIGNED: usize = 10;
 fn emit(value: Value) {
-    println!("{value}");
+    println!("{}", crate::tree::printable_json(&value.to_string()));
 }
 /// Builds the child's next block, commits it on the parent, and pushes it
 /// until a parent block that carries it is weighed. What was signed is kept,
@@ -216,6 +241,14 @@ pub async fn commit(target: &Target, options: Commit) -> Result<()> {
     let parent = parent.join("/");
     let signer = keys::load(&options.key)?;
     let rpc = target.must_run().await?;
+    let hosted = rpc.get("/hosted-chains").await?;
+    ensure!(
+        hosted["chains"]
+            .as_array()
+            .is_some_and(|chains| chains.iter().any(|chain| *chain == options.path)),
+        "the node does not host {}: `lattice child host {0}` first",
+        options.path
+    );
     let run = target.layout.root.join("run");
     std::fs::create_dir_all(&run)?;
     let journal_path = {
@@ -245,13 +278,15 @@ pub async fn commit(target: &Target, options: Commit) -> Result<()> {
     }
     ensure!(
         journal.chain == options.path && journal.signer == signer.address(),
-        "{} is for another chain or signer",
-        journal_path.display()
+        "{} holds a commit that {} signed and that has not ended: go on with that key, or remove the file to begin again",
+        journal_path.display(),
+        journal.signer
     );
     let save = |journal: &Journal| -> Result<()> {
         Ok(write_private(&journal_path, &serde_json::to_vec(journal)?)?)
     };
     let started = Instant::now();
+    let mut signed = 0;
     let rounds = async {
         loop {
             let round = async {
@@ -329,6 +364,9 @@ pub async fn commit(target: &Target, options: Commit) -> Result<()> {
                 }
                 if next == Step::Commit {
                     if journal.prepared.is_none() {
+                        if signed == MOST_SIGNED {
+                            return Ok(true);
+                        }
                         let built = journal.built.as_ref().context("nothing is built")?;
                         let nonce = rpc.nonce(signer.address(), &parent).await?;
                         let fee = match options.fee {
@@ -345,6 +383,7 @@ pub async fn commit(target: &Target, options: Commit) -> Result<()> {
                         let (signatures, _) = transaction::signed(&signer, &body)?;
                         journal.prepared = Some(Prepared { body, signatures });
                         save(&journal)?;
+                        signed += 1;
                     }
                     // Just what was signed, never another nonce.
                     let prepared = journal.prepared.as_ref().context("nothing is signed")?;
@@ -359,7 +398,10 @@ pub async fn commit(target: &Target, options: Commit) -> Result<()> {
                 Ok(false)
             };
             match round.await {
-                Ok(true) => return Ok(()),
+                Ok(true) if journal.done => return Ok(()),
+                Ok(true) => bail!(
+                    "{MOST_SIGNED} commits were paid for and none was weighed; do the parent's miners host this chain themselves?"
+                ),
                 Ok(false) => {}
                 Err(error) => {
                     emit(json!({"event":"childCommitRetry","error":format!("{error:#}")}));

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use lattice_mining::{authorization, is_private};
 use lattice_node::{
     config::{FILE_NAME, Layer, Layout, MergedConfig, valid_fragment_name, write_durably},
-    runtime::{creation, operator_config},
+    runtime::{creation, operator_config, tokens::Tokens},
     storage::{StorageDirectoryLock, StoreError, stopped_holds_blocks},
 };
 use reqwest::Method;
@@ -22,6 +22,9 @@ use url::Url;
 pub const OPERATOR: &str = "operator";
 /// For a node to answer once it starts, or to go once it is asked to.
 const PATIENCE: Duration = Duration::from_secs(180);
+/// The most a node is believed to ask: it may be anyone's, and what it names
+/// is signed.
+const HIGHEST_FEE: u64 = 1000;
 const LARGEST_ANSWER: usize = 64 * 1024 * 1024;
 
 pub struct Target {
@@ -39,17 +42,19 @@ impl Target {
             credential,
         })
     }
-    fn stopped(&self) -> Result<Option<StorageDirectoryLock>> {
-        let storage = self.layout.storage();
-        if !storage.try_exists()? {
-            return Ok(None);
-        }
-        match StorageDirectoryLock::acquire(storage) {
-            Ok(lock) => Ok(Some(lock)),
+    /// Keeps the node from starting, and other commands from changing it.
+    fn stopped(&self) -> Result<StorageDirectoryLock> {
+        let root = &self.layout.root;
+        ensure!(
+            root.is_dir(),
+            "{} is not a host's directory",
+            root.display()
+        );
+        match StorageDirectoryLock::acquire_soon(self.layout.storage()) {
             Err(StoreError::DirectoryInUse) => {
                 bail!("a node started meanwhile, or another command changes it; try again")
             }
-            Err(error) => Err(error.into()),
+            locked => Ok(locked?),
         }
     }
     fn local_runs(&self) -> Result<bool> {
@@ -85,19 +90,20 @@ impl Target {
         if self.node.is_some() {
             return self.rpc().map(Some);
         }
-        if !self.local_runs()? {
-            return Ok(None);
-        }
         let until = Instant::now() + PATIENCE;
         let mut said = false;
         loop {
+            // Held for a moment by another command, or by a node that ended.
+            if !self.local_runs()? {
+                return Ok(None);
+            }
             // Read again: a node that starts says anew where it is.
             let rpc = self.rpc()?;
             if rpc.health().await.is_some() {
                 return Ok(Some(rpc));
             }
             ensure!(
-                Instant::now() < until && self.local_runs()?,
+                Instant::now() < until,
                 "the node does not answer; see its log"
             );
             if !std::mem::replace(&mut said, true) {
@@ -140,7 +146,7 @@ impl Target {
     pub async fn put_fragment(&self, name: &str, object: &Map<String, Value>) -> Result<Value> {
         let body = serde_json::to_value(object)?;
         if let Some(rpc) = self.running().await? {
-            let path = format!("/config/fragments/{name}");
+            let path = format!("/config/fragments/{}", segment(name)?);
             return rpc.send(Method::PUT, &path, Some(&body)).await;
         }
         let _lock = self.stopped()?;
@@ -160,7 +166,7 @@ impl Target {
             edit(&mut object, &operator_config::stopped(&current))?;
             return self.save(name, &object);
         };
-        let path = format!("/config/fragments/{name}");
+        let path = format!("/config/fragments/{}", segment(name)?);
         for _ in 0..5 {
             let current = rpc.get("/config").await?;
             let (mut object, condition) = match rpc.fragment(name).await? {
@@ -184,6 +190,10 @@ impl Target {
         let bytes = serde_json::to_vec_pretty(object)?;
         let layer = Layer::parse(name, &bytes)?;
         let merged = MergedConfig::with(&self.layout.root, name, Some(layer))?;
+        // The node reads this one too before it starts.
+        if let Some(tokens) = &merged.topology.operator_tokens {
+            Tokens::load(&self.layout.root.join(tokens))?;
+        }
         write_durably(&file, &bytes)?;
         eprintln!("saved {}; the node reads it when it starts", file.display());
         Ok(operator_config::stopped(&merged))
@@ -229,7 +239,7 @@ pub struct Answer {
     pub bytes: Vec<u8>,
 }
 impl Answer {
-    fn body(self, method: &Method, path: &str) -> Result<Vec<u8>> {
+    pub fn body(self, method: &Method, path: &str) -> Result<Vec<u8>> {
         if (200..300).contains(&self.status) {
             return Ok(self.bytes);
         }
@@ -269,10 +279,14 @@ impl Rpc {
             base.scheme() == "https" || (base.scheme() == "http" && is_private(&base)),
             "a token is not sent in the clear over a public network: use https, or a private address"
         );
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(120))
-            .build()?;
+            .timeout(Duration::from_secs(120));
+        // A proxy the environment names would read the credential.
+        if base.scheme() == "http" {
+            http = http.no_proxy();
+        }
+        let http = http.build()?;
         Ok(Self {
             base,
             credential,
@@ -346,7 +360,7 @@ impl Rpc {
         self.get(&scoped(path, chain)).await
     }
     async fn fragment(&self, name: &str) -> Result<Option<(Map<String, Value>, String)>> {
-        let path = format!("/config/fragments/{name}");
+        let path = format!("/config/fragments/{}", segment(name)?);
         let answer = self.exchange(Method::GET, &path, None, None).await?;
         if answer.status == 404 && !answer.bytes.is_empty() {
             return Ok(None);
@@ -395,12 +409,22 @@ impl Rpc {
     }
     /// Asks it to stop, and waits until it has. False where whatever runs
     /// the node started it again.
-    pub async fn stop(&self) -> Result<bool> {
+    pub async fn stop(&self, target: &Target) -> Result<bool> {
         let before = self.started().await;
         self.send(Method::POST, "/stop", Some(&json!({}))).await?;
         let until = Instant::now() + PATIENCE;
+        let mut silent = 0;
         while Instant::now() < until {
-            if self.health().await.is_none() {
+            // One that is slow to answer runs still.
+            let gone = match target.node {
+                None => !target.local_runs()?,
+                Some(_) => {
+                    let answers = self.health().await.is_some();
+                    silent = if answers { 0 } else { silent + 1 };
+                    silent == 5
+                }
+            };
+            if gone {
                 return Ok(true);
             }
             if before.is_some() && self.started().await.is_some_and(|now| Some(now) != before) {
@@ -408,7 +432,7 @@ impl Rpc {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        bail!("the node still answers; see `lattice logs`")
+        bail!("the node was asked to stop, and still runs; see its log")
     }
     /// The next nonce of an account that has nothing waiting.
     pub async fn nonce(&self, address: &str, chain: &str) -> Result<u64> {
@@ -422,7 +446,7 @@ impl Rpc {
         let pool = self.of_chain("/api/mempool", chain).await?;
         for cid in pool["transactions"].as_array().into_iter().flatten() {
             let cid = cid.as_str().context("a waiting transaction has no CID")?;
-            let path = scoped(&format!("/api/transaction/{cid}"), chain);
+            let path = scoped(&format!("/api/transaction/{}", segment(cid)?), chain);
             let answer = self.exchange(Method::GET, &path, None, None).await?;
             // Mined or dropped since.
             if answer.status == 404 {
@@ -438,17 +462,34 @@ impl Rpc {
         Ok(nonce)
     }
     pub async fn fee(&self, chain: &str) -> Result<u64> {
-        number(&self.of_chain("/api/fees", chain).await?["minRelayFee"])
+        let fee = number(&self.of_chain("/api/fees", chain).await?["minRelayFee"])?;
+        ensure!(
+            fee <= HIGHEST_FEE,
+            "the node asks a fee of {fee}; to pay that, give it with --fee"
+        );
+        Ok(fee)
     }
 }
-fn scoped(path: &str, chain: &str) -> String {
+/// One name or CID as a part of a path.
+pub fn segment(name: &str) -> Result<String> {
+    ensure!(!["", ".", ".."].contains(&name), "{name:?} is not a name");
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_~.".contains(&b);
+    let coded = name.bytes().map(|b| match plain(b) {
+        true => char::from(b).to_string(),
+        false => format!("%{b:02X}"),
+    });
+    Ok(coded.collect())
+}
+/// `path` with the chain it is for, where that is not Nexus.
+pub fn scoped(path: &str, chain: &str) -> String {
     if chain == lattice_node::config::NEXUS {
         return path.into();
     }
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("chainPath", chain)
         .finish();
-    format!("{path}?{query}")
+    let join = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{join}{query}")
 }
 /// A number, which may be written as text.
 fn number(value: &Value) -> Result<u64> {

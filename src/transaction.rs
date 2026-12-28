@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use lattice_sdk::{
     primitives::*,
     transactions::{SigningAccount, transaction_payload},
@@ -201,7 +201,14 @@ pub async fn submit(
     let payload = transaction_payload(signatures, body)?;
     let answer = rpc
         .send(reqwest::Method::POST, "/transactions", Some(&payload))
-        .await?;
+        .await
+        // It may have arrived all the same.
+        .with_context(|| {
+            format!(
+                "sending transaction {}; so as not to pay twice, try again with --nonce {}",
+                signed.cid, body.nonce
+            )
+        })?;
     ensure!(
         answer["transactionCID"].as_str() == Some(&signed.cid),
         "the node answered for another transaction"

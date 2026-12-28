@@ -1300,6 +1300,7 @@ dependencies = [
  "lattice-node",
  "lattice-sdk",
  "lattice-validation",
+ "lattice-wasm",
  "libc",
  "rand_core 0.6.4",
  "reqwest",
