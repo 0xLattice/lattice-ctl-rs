@@ -188,3 +188,23 @@ pub fn signed(
     let payload = transaction_payload(&signatures, body)?;
     Ok((signatures, payload))
 }
+
+/// Sends what was signed. The answer is for just that transaction, or an
+/// error.
+pub async fn submit(
+    rpc: &crate::node::Rpc,
+    signatures: &BTreeMap<String, String>,
+    body: &TransactionBody,
+) -> Result<Value> {
+    let unsigned = lattice_sdk::transactions::encode_transaction_body(body)?;
+    let signed = lattice_sdk::transactions::encode_signed_transaction(signatures, &unsigned.cid)?;
+    let payload = transaction_payload(signatures, body)?;
+    let answer = rpc
+        .send(reqwest::Method::POST, "/transactions", Some(&payload))
+        .await?;
+    ensure!(
+        answer["transactionCID"].as_str() == Some(&signed.cid),
+        "the node answered for another transaction"
+    );
+    Ok(answer)
+}

@@ -1,162 +1,203 @@
-//! Operator mining loop over the shared production coordinator and workers.
-use crate::{
-    lifecycle::{
-        files::{self, Layout},
-        process, stop_process,
-    },
-    topology::{Topology, TopologyMine},
-};
+//! Mining a node's chains: a process of its own, and a client of the node.
+use crate::node::Target;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use lattice_mining::{
     Coordinator, CoordinatorOptions, CpuWorker, Cycle, HttpNodeClient, NodeClient, ProcessWorker,
     Worker, template_request,
 };
+use lattice_node::config::{FILE_NAME, RETIRED_MINING_KEY, write_durably, write_private};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Seek, Write},
-    os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
-        process::CommandExt,
-    },
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    collections::BTreeMap,
+    fs::File,
+    io::Write,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
+pub const SETTINGS_FILE: &str = "miner.json";
+/// For the node to build a template.
+const TEMPLATE_TIMEOUT: u64 = 60;
+
+/// The miner's own settings. A misspelt recipient would burn every reward,
+/// so a key it does not know is refused.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct MinerConfig {
+    pub worker: Option<String>,
+    pub workers: Option<usize>,
+    pub batch_size: Option<u64>,
+    pub recipients: BTreeMap<String, String>,
+    pub min_work: BTreeMap<String, String>,
+    pub min_block_interval_seconds: Option<u64>,
+    pub template_timeout_seconds: Option<u64>,
+    pub round_deadline_multiplier: Option<u32>,
+}
+pub struct Options {
+    pub target: Target,
+    /// Instead of the root's.
+    pub config: Option<PathBuf>,
+}
+impl Options {
+    fn root(&self) -> &std::path::Path {
+        &self.target.layout.root
+    }
+    /// The settings; those an older `lattice.json` holds are copied to the
+    /// miner's file, which is read from then on.
+    fn load(&self) -> Result<MinerConfig> {
+        let own = self.root().join(SETTINGS_FILE);
+        let file = self.config.as_ref().unwrap_or(&own);
+        if self.config.is_none()
+            && !own.try_exists()?
+            && let Some(mut mine) = retired(self.root())
+        {
+            mine.as_object_mut().and_then(|mine| mine.remove("enabled"));
+            let config: MinerConfig = serde_json::from_value(mine.clone())
+                .with_context(|| format!("{RETIRED_MINING_KEY} in {FILE_NAME}"))?;
+            write_durably(&own, &serde_json::to_vec_pretty(&mine)?)?;
+            eprintln!(
+                "copied {RETIRED_MINING_KEY} in {FILE_NAME} to {}, which the miner reads from now on",
+                own.display()
+            );
+            return Ok(config);
+        }
+        let bytes = std::fs::read(file).with_context(|| {
+            format!(
+                "no miner settings in {}: write its recipients there",
+                file.display()
+            )
+        })?;
+        serde_json::from_slice(&bytes).with_context(|| file.display().to_string())
+    }
+}
+fn retired(root: &std::path::Path) -> Option<Value> {
+    let bytes = std::fs::read(root.join(FILE_NAME)).ok()?;
+    let mut settings: Value = serde_json::from_slice(&bytes).ok()?;
+    let mine = settings.get_mut(RETIRED_MINING_KEY)?.take();
+    mine.is_object().then_some(mine)
+}
+/// Whether this root has a miner.
+pub fn configured(root: &std::path::Path) -> bool {
+    root.join(SETTINGS_FILE).exists() || retired(root).is_some()
+}
+
+/// The settings checked, and where the node is now.
+#[derive(PartialEq)]
 struct Settings {
-    mine: TopologyMine,
+    mine: MinerConfig,
     request: Value,
     worker: Option<PathBuf>,
-    rpc: u16,
-    workers: usize,
+    node: String,
+    credential: PathBuf,
 }
-fn settings(layout: &Layout) -> Result<Settings> {
-    let topology = Topology::load(&layout.root)?;
-    let mine = topology.mine.context("no mine section in lattice.json")?;
-    let workers = usize::try_from(mine.workers.unwrap_or(1))?;
-    ensure!(
-        (1..=1024).contains(&workers),
-        "mine.workers must be between 1 and 1024"
-    );
-    let entries = |map: &Option<std::collections::BTreeMap<String, String>>| {
-        map.iter()
-            .flat_map(|m| m.iter())
-            .map(|(path, value)| format!("{path}={value}"))
-            .collect::<Vec<_>>()
-    };
-    let request = template_request(&entries(&mine.recipients), &entries(&mine.min_work))?;
-    for value in mine.recipients.iter().flat_map(|m| m.values()) {
+impl Settings {
+    fn read(options: &Options) -> Result<Self> {
+        let mine = options.load()?;
         ensure!(
-            lattice_sdk::primitives::standard_cid(value),
-            "mining recipient must be a standard Lattice address"
+            mine.workers.is_none_or(|n| (1..=1024).contains(&n)),
+            "workers is 1 to 1024"
         );
-    }
-    let worker = match mine.worker.as_deref() {
-        None | Some("cpu") => None,
-        Some(path) => {
-            let path = Path::new(path);
-            let path = if path.is_absolute() {
-                path.to_owned()
-            } else {
-                layout.root.join(path)
-            }
-            .canonicalize()
-            .context("locating mining worker")?;
+        ensure!(mine.batch_size != Some(0), "batchSize is at least 1");
+        ensure!(
+            mine.template_timeout_seconds
+                .is_none_or(|n| (1..=TEMPLATE_TIMEOUT).contains(&n)),
+            "templateTimeoutSeconds is 1 to {TEMPLATE_TIMEOUT}"
+        );
+        ensure!(
+            mine.round_deadline_multiplier != Some(0),
+            "roundDeadlineMultiplier is at least 1"
+        );
+        for (chain, address) in &mine.recipients {
             ensure!(
-                path.is_file() && path.metadata()?.permissions().mode() & 0o111 != 0,
-                "mining worker must be executable"
+                lattice_sdk::primitives::standard_cid(address),
+                "the recipient for {chain} is not an address"
             );
-            Some(path)
         }
-    };
-    Ok(Settings {
-        mine,
-        request,
-        worker,
-        rpc: topology.rpc,
-        workers,
-    })
-}
-fn pid(layout: &Layout) -> PathBuf {
-    layout.root.join("run/mine.pid")
-}
-fn log(layout: &Layout) -> PathBuf {
-    layout.root.join("log/mine.log")
-}
-fn running(layout: &Layout) -> Result<Option<process::ProcessIdentity>> {
-    let path = pid(layout);
-    if !path.exists() {
-        return Ok(None);
+        let entries = |map: &BTreeMap<String, String>| {
+            map.iter()
+                .map(|(chain, value)| format!("{chain}={value}"))
+                .collect::<Vec<_>>()
+        };
+        let request = template_request(&entries(&mine.recipients), &entries(&mine.min_work))?;
+        let worker = match mine.worker.as_deref() {
+            None | Some("cpu") => None,
+            Some(path) => {
+                let path = options.root().join(path);
+                ensure!(path.is_file(), "no worker at {}", path.display());
+                Some(path)
+            }
+        };
+        let rpc = options.target.rpc()?;
+        Ok(Self {
+            mine,
+            request,
+            worker,
+            node: rpc.url().into(),
+            credential: rpc.credential().into(),
+        })
     }
-    let identity = serde_json::from_slice(&files::read(&path, 4096)?)?;
-    Ok(process::matches(&identity)?.then_some(identity))
-}
-fn owner(layout: &Layout) -> Result<File> {
-    layout.ensure("run")?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(layout.root.join("run/mine-owner.lock"))?;
-    file.try_lock_exclusive()
-        .context("another mining loop owns this host")?;
-    Ok(file)
+    fn coordinator(&self) -> Result<(Arc<HttpNodeClient>, Coordinator)> {
+        let timeout = self
+            .mine
+            .template_timeout_seconds
+            .unwrap_or(TEMPLATE_TIMEOUT);
+        let node = Arc::new(HttpNodeClient::new(
+            &self.node,
+            self.request.clone(),
+            Some(self.credential.clone()),
+            Duration::from_secs(timeout),
+            16 * 1024 * 1024,
+        )?);
+        let worker = |i| match &self.worker {
+            Some(path) => {
+                Arc::new(ProcessWorker::new(format!("worker-{i}"), path.clone())) as Arc<dyn Worker>
+            }
+            None => Arc::new(CpuWorker::new(format!("cpu-{i}"))) as Arc<dyn Worker>,
+        };
+        let options = CoordinatorOptions {
+            total_batch_size: self.mine.batch_size.unwrap_or(2_000_000_000),
+            ..Default::default()
+        };
+        let workers = (0..self.mine.workers.unwrap_or(1)).map(worker).collect();
+        let coordinator = Coordinator::new(node.clone(), workers, options);
+        Ok((node, coordinator))
+    }
 }
 fn event(value: Value) -> Result<()> {
     println!("{value}");
     std::io::stdout().flush()?;
     Ok(())
 }
-fn deadline(expiry: Duration, longest: Duration, multiplier: i64) -> Duration {
+fn deadline(expiry: Duration, longest: Duration, multiplier: u32) -> Duration {
     expiry
         .saturating_add(longest.min(expiry))
-        .checked_mul(u32::try_from(multiplier).unwrap_or(u32::MAX))
+        .checked_mul(multiplier)
         .unwrap_or(Duration::MAX)
 }
 async fn hold(duration: Duration, cancel: &CancellationToken) {
     tokio::select! {biased;_=cancel.cancelled()=>{},_=tokio::time::sleep(duration)=>{}}
 }
 
-/// Run on the caller's cancellation token; no wallet key or signing is needed.
-async fn mining_loop(
-    settings: Settings,
-    layout: &Layout,
-    once: bool,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    let node = Arc::new(HttpNodeClient::new(
-        &format!("http://127.0.0.1:{}", settings.rpc),
-        settings.request,
-        Some(layout.cookie()),
-        Duration::from_secs(settings.mine.template_timeout_seconds.unwrap_or(15)),
-        16 * 1024 * 1024,
-    )?);
-    let workers: Vec<Arc<dyn Worker>> = (0..settings.workers)
-        .map(|i| match &settings.worker {
-            Some(path) => {
-                Arc::new(ProcessWorker::new(format!("worker-{i}"), path.clone())) as Arc<dyn Worker>
-            }
-            None => Arc::new(CpuWorker::new(format!("cpu-{i}"))) as Arc<dyn Worker>,
-        })
-        .collect();
-    let mut coordinator = Coordinator::new(
-        node.clone(),
-        workers,
-        CoordinatorOptions {
-            total_batch_size: settings.mine.batch_size.unwrap_or(2_000_000_000),
-            ..Default::default()
-        },
-    );
+/// The mining loop, until `cancel`. It needs no wallet key and signs nothing.
+async fn mining_loop(options: Options, once: bool, cancel: &CancellationToken) -> Result<()> {
+    let mut settings = Settings::read(&options)?;
+    let (mut node, mut coordinator) = settings.coordinator()?;
     let mut longest = Duration::ZERO;
-    event(json!({"event":"mineReady"}))?;
     loop {
+        // Read again each round: a change applies to the next.
+        match Settings::read(&options) {
+            Ok(read) if read != settings => {
+                (node, coordinator) = read.coordinator()?;
+                settings = read;
+                event(json!({"event":"mineSettings"}))?;
+            }
+            Ok(_) => {}
+            Err(error) => event(json!({"event":"mineSettingsKept","error":format!("{error:#}")}))?,
+        }
         // Probe with the same recipient/minimum-work plan as the coordinator.
         let observed =
             tokio::select! {biased;_=cancel.cancelled()=>break,result=node.fetch_work()=>result};
@@ -233,140 +274,137 @@ async fn mining_loop(
     Ok(())
 }
 
-pub async fn run(root: &Path, once: bool, managed: bool) -> Result<()> {
-    let layout = Layout::open(root)?;
-    let settings = settings(&layout)?;
-    // Register handlers before acknowledging readiness to the spawning CLI.
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let cancel = CancellationToken::new();
-    let signal = cancel.clone();
-    let signals = tokio::spawn(async move {
-        tokio::select! {_=term.recv()=>{},_=interrupt.recv()=>{}};
-        signal.cancel();
-    });
-    let _owner = owner(&layout)?;
-    let identity =
-        process::inspect(std::process::id() as i32)?.context("cannot identify mining process")?;
-    let bytes = serde_json::to_vec(&identity)?;
-    if !managed {
-        let _lock = layout.lock()?;
-        ensure!(running(&layout)?.is_none(), "mining already running");
-        files::write(&pid(&layout), &bytes, false)?;
-    }
-    let result = mining_loop(settings, &layout, once, &cancel).await;
-    signals.abort();
-    // No spawn lock is required: compare-before-remove only targets this owner,
-    // while the exclusive lease still excludes another loop.
-    files::remove_if_unchanged(&pid(&layout), &bytes)?;
-    result
-}
-struct Starting(Option<Child>);
-impl Drop for Starting {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-pub async fn start(root: &Path) -> Result<Value> {
-    let layout = Layout::open(root)?;
-    let _lock = layout.lock()?;
-    settings(&layout)?;
-    ensure!(running(&layout)?.is_none(), "mining already running");
-    // Refuse a foreground miner even before its PID registration is visible.
-    {
-        let _lease = owner(&layout)?;
-    }
-    layout.ensure("log")?;
-    let path = pid(&layout);
-    if path.exists() {
-        std::fs::remove_file(&path)?;
-    }
-    let output = OpenOptions::new()
+/// Held by the loop that mines for this root; its file names the process.
+fn owner(root: &std::path::Path) -> Result<Option<File>> {
+    std::fs::create_dir_all(root.join("run"))?;
+    let file = std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(log(&layout))?;
-    let offset = output.metadata()?.len();
-    let binary = std::env::current_exe()?.canonicalize()?;
-    let child = Command::new(&binary)
-        .arg("--root")
-        .arg(&layout.root)
-        .args(["mine", "run", "--managed"])
-        .stdin(Stdio::null())
-        .stdout(output.try_clone()?)
-        .stderr(output)
-        .process_group(0)
-        .spawn()?;
-    let mut starting = Starting(Some(child));
-    let identity = process::inspect(starting.0.as_ref().unwrap().id() as i32)?
-        .context("mining loop exited during startup")?;
-    ensure!(
-        Path::new(&identity.executable) == binary,
-        "mining executable identity differs"
-    );
-    let bytes = serde_json::to_vec(&identity)?;
-    files::write(&path, &bytes, true)?;
-    let ready = async {
+        .truncate(false)
+        .write(true)
+        .open(root.join("run/mine-owner.lock"))?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+fn record(root: &std::path::Path) -> PathBuf {
+    root.join("run/mine.pid")
+}
+/// The loop in the foreground.
+pub async fn run(options: Options, once: bool) -> Result<()> {
+    let root = options.root().to_owned();
+    // Refused before anything runs.
+    Settings::read(&options)?;
+    let _owner = owner(&root)?.context("this root is mined for already")?;
+    #[cfg(unix)]
+    if let Some(own) = crate::process::inspect(std::process::id() as i32)? {
+        write_private(&record(&root), &serde_json::to_vec(&own)?)?;
+    }
+    let cancel = CancellationToken::new();
+    let stopped = cancel.clone();
+    let signals = tokio::spawn(async move {
+        let _ = crate::stop_signal().await;
+        stopped.cancel();
+    });
+    let mined = mining_loop(options, once, &cancel).await;
+    signals.abort();
+    let _ = std::fs::remove_file(record(&root));
+    mined
+}
+pub fn status(options: &Options) -> Result<Value> {
+    let settings = Settings::read(options)?;
+    Ok(
+        json!({"running": owner(options.root())?.is_none(), "node": settings.node, "settings": settings.mine}),
+    )
+}
+#[cfg(unix)]
+pub use background::{start, stop};
+#[cfg(unix)]
+mod background {
+    use super::*;
+    use crate::process::{ProcessIdentity, inspect, matches, signal};
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+    };
+
+    fn running(root: &std::path::Path) -> Result<Option<ProcessIdentity>> {
+        let Ok(bytes) = std::fs::read(record(root)) else {
+            return Ok(None);
+        };
+        let identity = serde_json::from_slice(&bytes)?;
+        Ok(matches(&identity)?.then_some(identity))
+    }
+    /// The loop as a process of its own, its output in `log/mine.log`.
+    pub async fn start(options: &Options) -> Result<Value> {
+        let root = options.root();
+        Settings::read(options)?;
+        ensure!(owner(root)?.is_some(), "this root is mined for already");
+        std::fs::create_dir_all(root.join("log"))?;
+        let log = root.join("log/mine.log");
+        let output = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg("--root").arg(root);
+        if let Some(node) = &options.target.node {
+            command.arg("--node").arg(node);
+        }
+        if let Some(file) = &options.target.credential {
+            command.arg("--token-file").arg(std::path::absolute(file)?);
+        }
+        command.args(["mine", "run"]);
+        if let Some(file) = &options.config {
+            command.arg("--config").arg(std::path::absolute(file)?);
+        }
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(output.try_clone()?)
+            .stderr(output)
+            .process_group(0)
+            .spawn()?;
+        let pid = child.id() as i32;
         let until = Instant::now() + Duration::from_secs(10);
-        loop {
-            ensure!(
-                starting.0.as_mut().unwrap().try_wait()?.is_none(),
-                "mining loop exited; inspect mine.log"
-            );
-            ensure!(Instant::now() < until, "mining startup timed out");
-            let mut file = File::open(log(&layout))?;
-            file.seek(std::io::SeekFrom::Start(offset))?;
-            let mut text = String::new();
-            file.take(1024 * 1024).read_to_string(&mut text)?;
-            if text
-                .lines()
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .any(|v| v["event"] == "mineReady")
-            {
-                return Ok::<_, anyhow::Error>(());
+        // Once it names itself it holds the root.
+        while running(root)?.is_none_or(|own| own.pid != pid) {
+            let ended = child.try_wait()?.is_some();
+            if ended || Instant::now() > until {
+                let _ = child.kill();
+                anyhow::bail!("mining did not start; see {}", log.display());
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        Ok(json!({"running": true, "pid": pid, "log": log}))
     }
-    .await;
-    if let Err(error) = ready {
-        files::remove_if_unchanged(&path, &bytes)?;
-        return Err(error);
+    /// It ends its round; one that does not is ended.
+    pub async fn stop(root: &std::path::Path) -> Result<bool> {
+        let Some(own) = running(root)? else {
+            return Ok(false);
+        };
+        signal(&own, libc::SIGTERM)?;
+        let until = Instant::now() + Duration::from_secs(60);
+        while inspect(own.pid)?.as_ref() == Some(&own) {
+            if Instant::now() > until {
+                signal(&own, libc::SIGKILL)?;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(true)
     }
-    let mut child = starting.0.take().unwrap();
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(json!({"running":true,"pid":identity.pid}))
-}
-pub async fn stop(root: &Path) -> Result<Value> {
-    let layout = Layout::open(root)?;
-    let _lock = layout.lock()?;
-    let path = pid(&layout);
-    if !path.exists() {
-        return Ok(json!({"stopped":false}));
-    }
-    let bytes = files::read(&path, 4096)?;
-    let identity = serde_json::from_slice(&bytes)?;
-    let stopped = stop_process(&identity).await?;
-    files::remove_if_unchanged(&path, &bytes)?;
-    Ok(json!({"stopped":stopped}))
-}
-pub fn status(root: &Path) -> Result<Value> {
-    let layout = Layout::open(root)?;
-    let _lock = layout.lock()?;
-    let settings = settings(&layout)?;
-    Ok(
-        json!({"running":running(&layout)?.map(|p|p.pid),"plan":settings.request,"workers":settings.workers,"worker":if settings.worker.is_some(){"process"}else{"cpu"},"rewardsWithoutRecipient":"burn","planAppliesOn":"next run/start; stop and start to reload"}),
-    )
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn options(root: &std::path::Path) -> Options {
+        Options {
+            target: Target::new(root, None, None).unwrap(),
+            config: None,
+        }
+    }
     #[test]
     fn round_bound_clamps_completed_time() {
         assert_eq!(
@@ -375,22 +413,32 @@ mod tests {
         );
     }
     #[test]
-    fn invalid_plan_fails_before_worker_spawn() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut topology = serde_json::to_value(Topology::default()).unwrap();
-        topology["mine"] = json!({"recipients":{"Nexus":"invalid"},"minWork":{"Nexus":"2^8"}});
-        std::fs::write(
-            temp.path().join("lattice.json"),
-            serde_json::to_vec(&topology).unwrap(),
-        )
-        .unwrap();
-        assert!(settings(&Layout::open(temp.path()).unwrap()).is_err());
-        topology["mine"] = json!({"minWork":{"Nexus":"0"}});
-        std::fs::write(
-            temp.path().join("lattice.json"),
-            serde_json::to_vec(&topology).unwrap(),
-        )
-        .unwrap();
-        assert!(settings(&Layout::open(temp.path()).unwrap()).is_err());
+    fn settings_that_would_burn_rewards_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        std::fs::write(root.path().join(FILE_NAME), r#"{"listen":4001,"rpc":8080}"#).unwrap();
+        let read = |mine: Value| {
+            std::fs::write(root.path().join(SETTINGS_FILE), mine.to_string()).unwrap();
+            Settings::read(&options).map(|_| ())
+        };
+        read(json!({"minWork":{"Nexus":"2^8"}})).unwrap();
+        for wrong in [
+            json!({"recipients":{"Nexus":"invalid"}}),
+            json!({"recipient":{}}),
+            json!({"minWork":{"Nexus":"0"}}),
+            json!({"workers":0}),
+        ] {
+            assert!(read(wrong.clone()).is_err(), "{wrong}");
+        }
+    }
+    #[test]
+    fn settings_an_older_host_kept_with_the_nodes_go_on() {
+        let root = tempfile::tempdir().unwrap();
+        let old = json!({"listen":4001,"rpc":8080,"mine":{"enabled":true,"workers":3}});
+        std::fs::write(root.path().join(FILE_NAME), old.to_string()).unwrap();
+        assert_eq!(options(root.path()).load().unwrap().workers, Some(3));
+        // The node may drop it now.
+        std::fs::write(root.path().join(FILE_NAME), r#"{"listen":4001,"rpc":8080}"#).unwrap();
+        assert_eq!(options(root.path()).load().unwrap().workers, Some(3));
     }
 }

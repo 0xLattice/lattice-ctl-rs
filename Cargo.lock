@@ -1291,6 +1291,7 @@ name = "lattice-ctl"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "fs2",
  "hex",
@@ -1299,7 +1300,6 @@ dependencies = [
  "lattice-node",
  "lattice-sdk",
  "lattice-validation",
- "lattice-wasm",
  "libc",
  "rand_core 0.6.4",
  "reqwest",
@@ -1365,6 +1365,8 @@ dependencies = [
  "fs2",
  "futures-util",
  "hex",
+ "hyper",
+ "hyper-util",
  "ivy",
  "ivy-core",
  "ivy-tally",

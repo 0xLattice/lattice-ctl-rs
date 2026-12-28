@@ -1,44 +1,23 @@
-//! Local operator CLI building blocks. Signing does not establish admission.
-pub mod keys;
-pub mod rpc;
-pub mod transaction;
-
-#[cfg(unix)]
-pub mod lifecycle;
-pub mod topology;
-#[cfg(not(unix))]
-pub mod lifecycle {
-    use anyhow::{Result, bail};
-    use serde_json::Value;
-    use std::{net::IpAddr, path::Path};
-    pub fn init(_: &Path, _: u16, _: u16, _: bool) -> Result<Value> {
-        bail!("host lifecycle requires Linux or macOS")
-    }
-    pub fn init_with_peers(_: &Path, _: u16, _: u16, _: bool, _: &[String]) -> Result<Value> {
-        bail!("host lifecycle requires Linux or macOS")
-    }
-    pub fn discover_node_binary() -> Result<std::path::PathBuf> {
-        bail!("host lifecycle requires Linux or macOS")
-    }
-    pub fn identity(_: &Path) -> Result<Value> {
-        bail!("host lifecycle requires Linux or macOS")
-    }
-    pub async fn up(_: &Path, _: &Path, _: IpAddr) -> Result<Value> {
-        bail!("host lifecycle requires Linux or macOS")
-    }
-    pub async fn down(_: &Path) -> Result<Value> {
-        bail!("host lifecycle requires Linux or macOS")
-    }
-}
-
-#[cfg(unix)]
-pub mod mining;
-
-#[cfg(unix)]
+//! `lattice`: runs and operates a host's node, and signs transactions.
 pub mod child;
-
+pub mod keys;
+pub mod mining;
+pub mod node;
+pub mod operate;
 #[cfg(unix)]
+pub(crate) mod process;
 pub mod service;
+pub mod transaction;
+pub mod tree;
 
-#[cfg(unix)]
-pub mod status;
+/// Ends once this process is asked to.
+pub(crate) async fn stop_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {ended = tokio::signal::ctrl_c() => ended, _ = term.recv() => Ok(())}
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
