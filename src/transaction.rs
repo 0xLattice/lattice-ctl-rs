@@ -199,19 +199,27 @@ pub async fn submit(
     let unsigned = lattice_sdk::transactions::encode_transaction_body(body)?;
     let signed = lattice_sdk::transactions::encode_signed_transaction(signatures, &unsigned.cid)?;
     let payload = transaction_payload(signatures, body)?;
+    let (method, path) = (reqwest::Method::POST, "/transactions");
     let answer = rpc
-        .send(reqwest::Method::POST, "/transactions", Some(&payload))
-        .await
-        // It may have arrived all the same.
-        .with_context(|| {
-            format!(
-                "sending transaction {}; so as not to pay twice, try again with --nonce {}",
-                signed.cid, body.nonce
-            )
-        })?;
-    ensure!(
-        answer["transactionCID"].as_str() == Some(&signed.cid),
-        "the node answered for another transaction"
-    );
-    Ok(answer)
+        .exchange(method.clone(), path, Some(&payload), None)
+        .await;
+    let refused = matches!(&answer, Ok(answer) if (400..500).contains(&answer.status));
+    let taken = answer.and_then(|answer| {
+        let answer = answer.json(&method, path)?;
+        ensure!(
+            answer["transactionCID"].as_str() == Some(&signed.cid),
+            "the node answered for another transaction"
+        );
+        Ok(answer)
+    });
+    if refused {
+        return taken;
+    }
+    // It may have been taken all the same.
+    taken.with_context(|| {
+        format!(
+            "sending transaction {}; so as not to pay twice, try again with --nonce {}",
+            signed.cid, body.nonce
+        )
+    })
 }

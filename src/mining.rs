@@ -407,6 +407,11 @@ mod background {
     pub async fn stop(root: &std::path::Path) -> Result<bool> {
         let Some(own) = running(root)? else {
             refuse_another(root)?;
+            ensure!(
+                owner(root)?.is_some(),
+                "a miner runs, but as another user, or {} is damaged",
+                record(root).display()
+            );
             return Ok(false);
         };
         signal(&own, libc::SIGTERM)?;

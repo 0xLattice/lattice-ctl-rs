@@ -241,14 +241,20 @@ pub async fn commit(target: &Target, options: Commit) -> Result<()> {
     let parent = parent.join("/");
     let signer = keys::load(&options.key)?;
     let rpc = target.must_run().await?;
-    let hosted = rpc.get("/hosted-chains").await?;
-    ensure!(
-        hosted["chains"]
-            .as_array()
-            .is_some_and(|chains| chains.iter().any(|chain| *chain == options.path)),
-        "the node does not host {}: `lattice child host {0}` first",
-        options.path
-    );
+    // A token may reach only what a commit needs, which this is not.
+    if let Ok(hosted) = rpc.get("/hosted-chains").await {
+        ensure!(
+            hosted["chains"]
+                .as_array()
+                .is_some_and(|chains| chains.iter().any(|chain| *chain == options.path)),
+            "the node does not host {}: `lattice child host {0}` first",
+            options.path
+        );
+    }
+    let fee = match options.fee {
+        Some(fee) => fee,
+        None => rpc.fee(&parent).await?,
+    };
     let run = target.layout.root.join("run");
     std::fs::create_dir_all(&run)?;
     let journal_path = {
@@ -369,10 +375,6 @@ pub async fn commit(target: &Target, options: Commit) -> Result<()> {
                         }
                         let built = journal.built.as_ref().context("nothing is built")?;
                         let nonce = rpc.nonce(signer.address(), &parent).await?;
-                        let fee = match options.fee {
-                            Some(fee) => fee,
-                            None => rpc.fee(&parent).await?,
-                        };
                         let plan = ActionPlan::CommitChild {
                             directory: directory.clone(),
                             block: built.block_cid.clone(),
@@ -400,7 +402,7 @@ pub async fn commit(target: &Target, options: Commit) -> Result<()> {
             match round.await {
                 Ok(true) if journal.done => return Ok(()),
                 Ok(true) => bail!(
-                    "{MOST_SIGNED} commits were paid for and none was weighed; do the parent's miners host this chain themselves?"
+                    "{MOST_SIGNED} commits were signed and none was weighed; do the parent's miners host this chain themselves?"
                 ),
                 Ok(false) => {}
                 Err(error) => {

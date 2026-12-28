@@ -95,6 +95,11 @@ def main():
             away.lattice(*there, 'config', 'set', 'announceLifetime=60', root=False)
             assert json.loads(away.lattice(*there, 'config', 'get', 'announceLifetime', root=False)) == 60
             assert 'in the clear' in away.lattice('--node', 'http://8.8.8.8:1', '--token-file', token, 'status', root=False, ok=False)
+            tokens = json.loads((root/'tokens.json').read_text()); (root/'tokens.json').write_text(json.dumps(tokens + [{**tokens[0], 'name': 'a@b+c', 'sha256': '1'*64}]))
+            host.lattice('restart'); host.lattice('tokens', 'revoke', 'a@b+c'); host.lattice('tokens', 'create', '..', '--role', 'read', ok=False)
+            assert [t['name'] for t in host.json('tokens', 'list')] == ['desk']
+            # Not a host's directory: nothing is left in it.
+            (base/'empty').mkdir(); Host(base/'empty').lattice('config', 'set', 'minRelayFee=1', ok=False); assert not list((base/'empty').iterdir())
             greedy = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Greedy); threading.Thread(target=greedy.serve_forever, daemon=True).start()
             away.lattice('key', 'generate', '--out', base/'spare', root=False); there2 = ['--node', f'http://127.0.0.1:{greedy.server_port}', '--token-file', token]
             assert '--fee' in away.lattice(*there2, 'tx', '--key', base/'spare', 'send', '--to', 'x', '--amount', 1, root=False, ok=False) and not Greedy.asked
@@ -126,6 +131,9 @@ def main():
             assert sent['transactionCID'] in pool()
             until = time.time()+60
             while pool(): assert time.time() < until; subprocess.run([CTL, '--root', base/'nowhere', *there, 'mine', 'run', '--once', '--config', base/'miner.json'], capture_output=True, timeout=60)
+            # Elsewhere, with a token for no more than a commit needs.
+            routes = ['GET /health', 'GET /api/fees', 'GET /api/mempool', 'GET /api/transaction/{cid}', 'GET /api/state/account/{addr}', 'POST /transactions', 'POST /child-blocks', 'POST /child-blocks/build', 'GET /child-blocks/commitment']
+            host.lattice('tokens', 'create', 'author', *[w for r in routes for w in ('--route', r)], '--out', base/'author')
             # A child's block carried by its parent's: cut short, across a restart, with what was signed.
             # The miner is one that does not host the child: one that does carries its own block of it.
             other.lattice('init', '--listen', listen2, '--rpc-port', rpc2, '--peer', made['peerString'].replace('<this-host>', '127.0.0.1'))
@@ -133,7 +141,7 @@ def main():
             until = time.time()+60
             while height(other) != height(host): assert time.time() < until, other.lattice('status'); time.sleep(.2)
             journal = root/'run/child-Nexus%2FAlpha.json'
-            commit = lambda: subprocess.Popen([CTL, '--root', root, 'child', 'commit', 'Nexus/Alpha', '--key', base/'wallet', '--poll-ms', '100', '--timeout-seconds', '60'], stdout=open(base/'commit.log', 'a'), stderr=subprocess.STDOUT)
+            commit = lambda: subprocess.Popen([CTL, '--root', root, '--node', f'http://127.0.0.1:{operator}', '--token-file', base/'author', 'child', 'commit', 'Nexus/Alpha', '--key', base/'wallet', '--poll-ms', '100', '--timeout-seconds', '60'], stdout=open(base/'commit.log', 'a'), stderr=subprocess.STDOUT)
             first = commit(); until = time.time()+30
             while not (journal.exists() and json.loads(journal.read_text())['accepted']): assert time.time() < until, (base/'commit.log').read_text(); time.sleep(.05)
             first.terminate(); assert first.wait(10) == 0
@@ -146,7 +154,7 @@ def main():
             host.lattice('tokens', 'revoke', 'desk'); assert '401' in away.lattice(*there, 'config', 'get', root=False, ok=False)
             assert 'back' in host.lattice('wipe') and height(host) < 1 and host.json('identity') == made
             assert host.lattice('down').strip() == 'stopped'
-            host.thread.join(20); assert host.exits == [75, 75, 75, 75, 0], host.exits
+            host.thread.join(20); assert host.exits == [75, 75, 75, 75, 75, 0], host.exits
             assert not (root/'chains/Nexus/.rpc-address').exists()
             host.lattice('wipe'); assert not list((root/'chains/Nexus').glob('*.db'))
             assert '<string>up</string>' in host.lattice('emit-launchd') and 'mine run' in host.lattice('emit-systemd')

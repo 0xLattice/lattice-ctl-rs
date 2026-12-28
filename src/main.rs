@@ -1,16 +1,21 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
+#[cfg(unix)]
+use lattice_ctl::service;
 use lattice_ctl::{
     child, keys, mining,
     node::{OPERATOR, Target, scoped, segment},
-    operate, service,
+    operate,
     transaction::{self, ActionPlan},
     tree,
 };
 use lattice_node::config::{Layer, MergedConfig, NEXUS, write_private};
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{
+    io::{IsTerminal, Write},
+    path::PathBuf,
+};
 
 /// Run and operate a Lattice host, and sign transactions.
 #[derive(Parser)]
@@ -135,11 +140,13 @@ enum Command {
         #[arg(long)]
         body: Option<PathBuf>,
     },
+    #[cfg(unix)]
     /// Print systemd units for the node and its miner.
     EmitSystemd {
         #[arg(long, default_value = "/usr/local/bin/lattice")]
         binary: PathBuf,
     },
+    #[cfg(unix)]
     /// Print a launchd job (macOS) for the node.
     EmitLaunchd {
         #[arg(long, default_value = "/usr/local/bin/lattice")]
@@ -516,18 +523,25 @@ async fn run(cli: Cli) -> Result<()> {
             let bytes = answer.await?.body(&method, &path)?;
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(value) => output(&value),
-                // The logs or the metrics, say.
+                // The logs or a volume, say.
+                Err(_) if !std::io::stdout().is_terminal() => {
+                    Ok(std::io::stdout().write_all(&bytes)?)
+                }
                 Err(_) => {
-                    print!("{}", tree::printable(&String::from_utf8_lossy(&bytes)));
+                    let text = std::str::from_utf8(&bytes)
+                        .context("the answer is not text; send it to a file")?;
+                    print!("{}", tree::printable(text));
                     Ok(())
                 }
             }
         }
+        #[cfg(unix)]
         Command::EmitSystemd { binary } => {
             MergedConfig::load(&layout.root)?;
             print!("{}", service::systemd(&layout.root, &binary)?);
             Ok(())
         }
+        #[cfg(unix)]
         Command::EmitLaunchd { binary, label } => {
             MergedConfig::load(&layout.root)?;
             print!("{}", service::launchd(&layout.root, &binary, &label)?);

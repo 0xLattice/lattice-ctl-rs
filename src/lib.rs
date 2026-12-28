@@ -6,6 +6,7 @@ pub mod node;
 pub mod operate;
 #[cfg(unix)]
 pub(crate) mod process;
+#[cfg(unix)]
 pub mod service;
 pub mod transaction;
 pub mod tree;

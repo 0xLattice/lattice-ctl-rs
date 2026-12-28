@@ -46,8 +46,8 @@ impl Target {
     fn stopped(&self) -> Result<StorageDirectoryLock> {
         let root = &self.layout.root;
         ensure!(
-            root.is_dir(),
-            "{} is not a host's directory",
+            root.join(FILE_NAME).is_file(),
+            "{} is not a host's directory: it has no {FILE_NAME}",
             root.display()
         );
         match StorageDirectoryLock::acquire_soon(self.layout.storage()) {
@@ -256,7 +256,7 @@ impl Answer {
         });
         bail!("{method} {path}: HTTP {}: {why}", self.status)
     }
-    fn json(self, method: &Method, path: &str) -> Result<Value> {
+    pub fn json(self, method: &Method, path: &str) -> Result<Value> {
         let bytes = self.body(method, path)?;
         if bytes.is_empty() {
             return Ok(Value::Null);
@@ -372,11 +372,16 @@ impl Rpc {
         let object = Layer::parse(name, &answer.body(&Method::GET, &path)?)?.object;
         Ok(Some((object, version)))
     }
-    /// The status `/health` answers with, which needs no credential.
+    /// The status `/health` answers with, which needs no credential. None
+    /// where only a proxy in front of the node answers.
     async fn health(&self) -> Option<u16> {
         let request = self.http.get(self.base.join("/health").ok()?);
         let answer = request.timeout(Duration::from_secs(5)).send().await.ok()?;
-        Some(answer.status().as_u16())
+        match answer.status().as_u16() {
+            502 | 504 => None,
+            503 => answer.json::<Value>().await.ok().map(|_| 503),
+            status => Some(status),
+        }
     }
     async fn started(&self) -> Option<f64> {
         self.get("/status").await.ok()?["startedAt"].as_f64()
@@ -416,18 +421,19 @@ impl Rpc {
         let mut silent = 0;
         while Instant::now() < until {
             // One that is slow to answer runs still.
+            let answers = self.health().await.is_some();
+            silent = if answers { 0 } else { silent + 1 };
             let gone = match target.node {
                 None => !target.local_runs()?,
-                Some(_) => {
-                    let answers = self.health().await.is_some();
-                    silent = if answers { 0 } else { silent + 1 };
-                    silent == 5
-                }
+                Some(_) => silent == 5,
             };
             if gone {
                 return Ok(true);
             }
-            if before.is_some() && self.started().await.is_some_and(|now| Some(now) != before) {
+            if answers
+                && before.is_some()
+                && self.started().await.is_some_and(|now| Some(now) != before)
+            {
                 return Ok(false);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
