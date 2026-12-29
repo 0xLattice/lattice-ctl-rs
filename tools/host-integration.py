@@ -164,6 +164,7 @@ def main():
             done = json.loads(journal.read_text()); assert done['done'] and done['prepared'] == signed
             # Gone, then nothing left but what is kept.
             host.lattice('tokens', 'revoke', 'desk'); assert '401' in away.lattice(*there, 'config', 'get', root=False, ok=False)
+            other.lattice('down') # or it gives the wiped node its blocks back
             assert 'back' in host.lattice('wipe') and height(host) < 1 and host.json('identity') == made
             assert host.lattice('down').strip() == 'stopped'
             host.thread.join(20); assert host.exits == [75, 75, 75, 75, 75, 0], host.exits
