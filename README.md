@@ -75,7 +75,10 @@ the background (not on Windows), and `mine status` says whether it runs.
 ## Keys and transactions
 
 `key generate --out FILE` makes a wallet key file only its owner can read, and
-never overwrites one. `tx` signs with `--key FILE`: `send`, `deposit`,
+never overwrites one. With `--type slh-dsa-sha2-128s` the key is hash-based
+(FIPS 205): its security rests on SHA-256 alone, its signatures are 7,856 bytes,
+so a transaction takes more block space, and signing takes longer. The file says
+which kind it holds. `tx` signs with `--key FILE`: `send`, `deposit`,
 `receipt`, `withdraw` and `commit-child`. The nonce and the fee are asked of
 the node, unless `--nonce` and `--fee` give them; it is refused to pick a nonce
 while the signer has a transaction waiting, and to pay more than 1000 because

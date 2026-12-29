@@ -1,7 +1,6 @@
 use anyhow::Result;
 use anyhow::{Context, ensure};
-use lattice_sdk::transactions::SigningAccount;
-use rand_core::RngCore;
+use lattice_sdk::transactions::{KeyType, SigningAccount};
 use serde::Deserialize;
 use serde::Serialize;
 use std::path::Path;
@@ -31,13 +30,11 @@ impl From<&SigningAccount> for PublicKeyInfo {
         }
     }
 }
-pub fn generate(path: &Path) -> Result<PublicKeyInfo> {
-    let mut seed = [0; 32];
-    rand_core::OsRng.fill_bytes(&mut seed);
-    let account = SigningAccount::from_private_key(&seed)?;
+pub fn generate(path: &Path, key_type: KeyType) -> Result<PublicKeyInfo> {
+    let account = SigningAccount::generate(key_type)?;
     let file = KeyFile {
         address: account.address().into(),
-        private_key: hex::encode(seed),
+        private_key: hex::encode(account.private_key()),
         public_key: account.public_key().into(),
     };
     let bytes = serde_json::to_vec_pretty(&file)?;
@@ -66,11 +63,9 @@ pub fn load(path: &Path) -> Result<SigningAccount> {
     file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 16 * 1024, "key file is too large");
     let decoded: KeyFile = serde_json::from_slice(&bytes).context("invalid key file JSON")?;
-    let seed: [u8; 32] = hex::decode(&decoded.private_key)
-        .context("privateKey must be hex")?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("privateKey must contain 32 bytes"))?;
-    let account = SigningAccount::from_private_key(&seed)?;
+    // Its length says which kind of key it is.
+    let private = hex::decode(&decoded.private_key).context("privateKey must be hex")?;
+    let account = SigningAccount::from_private_key(&private)?;
     ensure!(
         account.public_key() == decoded.public_key,
         "publicKey does not match privateKey"

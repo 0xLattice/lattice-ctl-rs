@@ -131,6 +131,14 @@ def main():
             assert sent['transactionCID'] in pool()
             until = time.time()+60
             while pool(): assert time.time() < until; subprocess.run([CTL, '--root', base/'nowhere', *there, 'mine', 'run', '--once', '--config', base/'miner.json'], capture_output=True, timeout=60)
+            # A hash-based key is paid like any other, and spends.
+            quantum = host.json('key', 'generate', '--out', base/'quantum', '--type', 'slh-dsa-sha2-128s')['address']
+            def mined():
+                until = time.time()+60
+                while pool(): assert time.time() < until; subprocess.run([CTL, '--root', base/'nowhere', *there, 'mine', 'run', '--once', '--config', base/'miner.json'], capture_output=True, timeout=60)
+            held = lambda: int(json.loads(host.lattice('rpc', f'/api/state/account/{quantum}'))['balance'])
+            host.lattice('tx', '--key', base/'wallet', 'send', '--to', quantum, '--amount', 50); mined(); assert held() == 50
+            host.lattice('tx', '--key', base/'quantum', 'send', '--to', address, '--amount', 20, '--fee', 5); mined(); assert held() == 25
             # Elsewhere, with a token for no more than a commit needs.
             routes = ['GET /health', 'GET /api/fees', 'GET /api/mempool', 'GET /api/transaction/{cid}', 'GET /api/state/account/{addr}', 'POST /transactions', 'POST /child-blocks', 'POST /child-blocks/build', 'GET /child-blocks/commitment']
             host.lattice('tokens', 'create', 'author', *[w for r in routes for w in ('--route', r)], '--out', base/'author')

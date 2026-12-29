@@ -35,7 +35,8 @@ fn managed_transactions_only_sign_for_committed_hosted_paths() {
     )
     .unwrap();
     let key = directory.path().join("key.json");
-    let public = lattice_ctl::keys::generate(&key).unwrap();
+    let public =
+        lattice_ctl::keys::generate(&key, lattice_sdk::transactions::KeyType::Ed25519).unwrap();
     for chain in ["Nexus", "Nexus/Alpha"] {
         let result = draft(&root, &key, chain, &public.address);
         assert!(

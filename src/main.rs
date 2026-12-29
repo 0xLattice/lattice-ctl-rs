@@ -10,6 +10,7 @@ use lattice_ctl::{
     tree,
 };
 use lattice_node::config::{Layer, MergedConfig, NEXUS, write_private};
+use lattice_sdk::transactions::KeyType;
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::{
@@ -289,11 +290,30 @@ enum ChildCommand {
         timeout_seconds: Option<u64>,
     },
 }
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Scheme {
+    Ed25519,
+    #[value(name = "slh-dsa-sha2-128s")]
+    SlhDsa,
+}
+impl From<Scheme> for KeyType {
+    fn from(scheme: Scheme) -> Self {
+        match scheme {
+            Scheme::Ed25519 => Self::Ed25519,
+            Scheme::SlhDsa => Self::SlhDsaSha2_128s,
+        }
+    }
+}
 #[derive(Subcommand)]
 enum KeyCommand {
+    /// Make a key file. An existing file is never overwritten.
     Generate {
         #[arg(long)]
         out: PathBuf,
+        /// What it signs with. slh-dsa-sha2-128s is hash-based: its security
+        /// rests on SHA-256 alone, and its signatures are 7,856 bytes.
+        #[arg(long = "type", value_enum, default_value_t = Scheme::Ed25519)]
+        scheme: Scheme,
     },
     Show {
         #[arg(long)]
@@ -510,7 +530,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Mine { command } => mine(target, command).await,
         Command::Key { command } => match command {
-            KeyCommand::Generate { out } => output(&keys::generate(&out)?),
+            KeyCommand::Generate { out, scheme } => output(&keys::generate(&out, scheme.into())?),
             KeyCommand::Show { key } => output(&keys::PublicKeyInfo::from(&keys::load(&key)?)),
         },
         Command::Tx { options, command } => sign(&target, &cli.chain, options, command).await,

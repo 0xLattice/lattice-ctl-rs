@@ -3,9 +3,6 @@
 Ported from the Swift node's `LatticeCtl` and `LatticeCtlCore`, 7.1.1. The
 commands, the files of a root and the node's API are the same.
 
-Missing: SLH-DSA wallet keys. `key generate` makes ed25519 keys alone, and an
-SLH-DSA key file from the Swift tool does not sign here.
-
 What differs:
 
 - `lattice up` on Windows waits for the node and ends with its exit code; there
