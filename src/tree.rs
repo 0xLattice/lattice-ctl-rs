@@ -189,14 +189,19 @@ fn names(value: &Value) -> Option<String> {
     let names: Vec<_> = value.as_array()?.iter().filter_map(Value::as_str).collect();
     (!names.is_empty()).then(|| names.join(", "))
 }
+/// Characters that turn the direction of what is written after them.
+fn turns(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
 /// A node may be anyone's; its words do not steer the terminal.
 pub fn printable(text: &str) -> String {
-    text.replace(|c: char| c.is_control() && !"\n\t".contains(c), "?")
+    let steers = |c: char| (c.is_control() && !"\n\t".contains(c)) || turns(c);
+    text.replace(steers, "?")
 }
 /// JSON to print: what it leaves of the control characters is escaped too.
 pub fn printable_json(text: &str) -> String {
     let coded = |c: char| match c {
-        '\u{7f}'..='\u{9f}' => format!("\\u{:04x}", c as u32),
+        c if ('\u{7f}'..='\u{9f}').contains(&c) || turns(c) => format!("\\u{:04x}", c as u32),
         c => c.to_string(),
     };
     text.chars().map(coded).collect()

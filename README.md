@@ -101,3 +101,4 @@ python3 tools/host-integration.py
 The second runs the real tool and real nodes on this machine: a host from
 `init` to `wipe`, a node started again by its manager, a token from elsewhere,
 child chains, mining, and a commit resumed across a restart.
+`tools/swift-interop.py DIRECTORY` does the same beside a Swift node and tool.

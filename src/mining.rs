@@ -3,8 +3,8 @@ use crate::node::Target;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use lattice_mining::{
-    Coordinator, CoordinatorOptions, CpuWorker, Cycle, HttpNodeClient, NodeClient, ProcessWorker,
-    Worker, template_request,
+    Coordinator, CoordinatorOptions, CpuWorker, Cycle, HttpNodeClient, ProcessWorker, Worker,
+    template_request,
 };
 use lattice_node::config::{FILE_NAME, RETIRED_MINING_KEY, write_durably};
 use serde::{Deserialize, Serialize};
@@ -140,7 +140,7 @@ impl Settings {
             credential: rpc.credential().into(),
         })
     }
-    fn coordinator(&self) -> Result<(Arc<HttpNodeClient>, Coordinator)> {
+    fn coordinator(&self) -> Result<Coordinator> {
         let timeout = self
             .mine
             .template_timeout_seconds
@@ -163,8 +163,7 @@ impl Settings {
             ..Default::default()
         };
         let workers = (0..self.mine.workers.unwrap_or(1)).map(worker).collect();
-        let coordinator = Coordinator::new(node.clone(), workers, options);
-        Ok((node, coordinator))
+        Ok(Coordinator::new(node, workers, options))
     }
 }
 fn event(value: Value) -> Result<()> {
@@ -172,11 +171,15 @@ fn event(value: Value) -> Result<()> {
     std::io::stdout().flush()?;
     Ok(())
 }
-fn deadline(expiry: Duration, longest: Duration, multiplier: u32) -> Duration {
-    expiry
-        .saturating_add(longest.min(expiry))
+/// Work never expires on a clock: this only ends a round that hangs. A round
+/// that took long counts for no more than a first one may.
+fn deadline(longest: Duration, multiplier: u32) -> Duration {
+    let first = Duration::from_secs(600);
+    longest
+        .min(first)
         .checked_mul(multiplier)
         .unwrap_or(Duration::MAX)
+        .max(first)
 }
 async fn hold(duration: Duration, cancel: &CancellationToken) {
     tokio::select! {biased;_=cancel.cancelled()=>{},_=tokio::time::sleep(duration)=>{}}
@@ -185,37 +188,20 @@ async fn hold(duration: Duration, cancel: &CancellationToken) {
 /// The mining loop, until `cancel`. It needs no wallet key and signs nothing.
 async fn mining_loop(options: Options, once: bool, cancel: &CancellationToken) -> Result<()> {
     let mut settings = Settings::read(&options)?;
-    let (mut node, mut coordinator) = settings.coordinator()?;
+    let mut coordinator = settings.coordinator()?;
     let mut longest = Duration::ZERO;
     loop {
         // Read again each round: a change applies to the next.
         match Settings::read(&options) {
             Ok(read) if read != settings => {
-                (node, coordinator) = read.coordinator()?;
+                coordinator = read.coordinator()?;
                 settings = read;
                 event(json!({"event":"mineSettings"}))?;
             }
             Ok(_) => {}
             Err(error) => event(json!({"event":"mineSettingsKept","error":format!("{error:#}")}))?,
         }
-        // Probe with the same recipient/minimum-work plan as the coordinator.
-        let observed =
-            tokio::select! {biased;_=cancel.cancelled()=>break,result=node.fetch_work()=>result};
-        let expiry = observed
-            .ok()
-            .flatten()
-            .and_then(|work| work.lifetime)
-            .filter(|expiry| !expiry.is_zero());
-        let Some(expiry) = expiry else {
-            event(json!({"event":"notMining","reason":"no usable template expiry"}))?;
-            if once {
-                anyhow::bail!("node provided no usable template expiry")
-            }
-            hold(Duration::from_secs(5), cancel).await;
-            continue;
-        };
         let bound = deadline(
-            expiry,
             longest,
             settings.mine.round_deadline_multiplier.unwrap_or(10),
         );
@@ -244,29 +230,34 @@ async fn mining_loop(options: Options, once: bool, cancel: &CancellationToken) -
             longest = longest.max(elapsed);
         }
         event(serde_json::to_value(&cycle)?)?;
+        if matches!(cycle, Cycle::Backoff) {
+            event(json!({"event":"notMining","reason":"no usable work from the node"}))?;
+        }
         if matches!(cycle, Cycle::Cancelled) || cancel.is_cancelled() {
             break;
         }
-        let trouble = matches!(cycle, Cycle::NodeFailed { .. } | Cycle::WorkerFailed { .. });
+        let trouble = matches!(
+            cycle,
+            Cycle::NodeFailed { .. } | Cycle::WorkerFailed { .. } | Cycle::Backoff
+        );
         if once {
             ensure!(!trouble, "mining round failed");
             break;
         }
-        let accepted = matches!(
-            cycle,
-            Cycle::Submitted {
-                submission: lattice_mining::Submission { accepted: true, .. },
-                ..
-            }
-        );
-        if accepted {
+        let submission = match &cycle {
+            Cycle::Submitted { submission, .. } => Some(submission),
+            _ => None,
+        };
+        // A child's block alone is no reason to wait.
+        let refused = submission.is_some_and(|s| !s.accepted && s.disposition != "childOnly");
+        if submission.is_some_and(|s| s.accepted) {
             hold(
                 Duration::from_secs(settings.mine.min_block_interval_seconds.unwrap_or(0))
                     .saturating_sub(elapsed),
                 cancel,
             )
             .await;
-        } else if trouble || matches!(cycle, Cycle::Backoff | Cycle::Submitted { .. }) {
+        } else if trouble || refused {
             hold(Duration::from_secs(5), cancel).await;
         }
     }
@@ -290,21 +281,32 @@ fn owner(root: &std::path::Path) -> Result<Option<File>> {
         Err(error) => Err(error.into()),
     }
 }
-/// A miner the Swift tool runs: it holds no lock, and records `PID lattice`.
+/// A miner the Swift tool runs. It holds no lock: `mine start` records
+/// `PID lattice`, and each round of any records its coordinator.
+#[cfg(unix)]
+fn another(root: &std::path::Path) -> Result<Option<i32>> {
+    for file in [record(root), root.join("run/mine-coordinator.pid")] {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        let mut words = text.split_whitespace();
+        let (Some(Ok(pid)), Some(name)) = (words.next().map(str::parse), words.next()) else {
+            continue;
+        };
+        if pid > 1
+            && crate::process::inspect(pid)?
+                .is_some_and(|own| own.executable.rsplit('/').next() == Some(name))
+        {
+            return Ok(Some(pid));
+        }
+    }
+    Ok(None)
+}
 #[cfg(unix)]
 fn refuse_another(root: &std::path::Path) -> Result<()> {
-    let text = std::fs::read_to_string(record(root)).unwrap_or_default();
-    let mut words = text.split_whitespace();
-    let (Some(Ok(pid)), Some(name)) = (words.next().map(str::parse), words.next()) else {
-        return Ok(());
-    };
-    let runs = pid > 1
-        && crate::process::inspect(pid)?
-            .is_some_and(|own| own.executable.rsplit('/').next() == Some(name));
-    ensure!(
-        !runs,
-        "this root is mined for already, by process {pid} of another lattice: stop it with that"
-    );
+    if let Some(pid) = another(root)? {
+        anyhow::bail!(
+            "this root is mined for already, by process {pid} of another lattice: stop it with that"
+        );
+    }
     Ok(())
 }
 fn record(root: &std::path::Path) -> PathBuf {
@@ -335,9 +337,10 @@ pub async fn run(options: Options, once: bool) -> Result<()> {
 }
 pub fn status(options: &Options) -> Result<Value> {
     let settings = Settings::read(options)?;
-    Ok(
-        json!({"running": owner(options.root())?.is_none(), "node": settings.node, "settings": settings.mine}),
-    )
+    let running = owner(options.root())?.is_none();
+    #[cfg(unix)]
+    let running = running || another(options.root())?.is_some();
+    Ok(json!({"running": running, "node": settings.node, "settings": settings.mine}))
 }
 #[cfg(unix)]
 pub use background::{start, stop};
@@ -435,11 +438,9 @@ mod tests {
         }
     }
     #[test]
-    fn round_bound_clamps_completed_time() {
-        assert_eq!(
-            deadline(Duration::from_secs(30), Duration::from_secs(3000), 10),
-            Duration::from_secs(600)
-        );
+    fn a_round_may_take_ten_minutes_and_slow_ones_do_not_add_up() {
+        let bound = |seconds| deadline(Duration::from_secs(seconds), 10).as_secs();
+        assert_eq!([0, 30, 90, 3000].map(bound), [600, 600, 900, 6000]);
     }
     #[test]
     fn settings_that_would_burn_rewards_are_refused() {

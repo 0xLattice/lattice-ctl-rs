@@ -27,3 +27,31 @@ fn a_swift_hash_based_key_file_loads() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(keys::load(&path).unwrap().address(), address);
 }
+/// A file that is not as it should be is refused without a word of the secret.
+#[test]
+fn a_damaged_key_file_is_not_printed() {
+    let folder = tempfile::tempdir().unwrap();
+    let secret = "5e".repeat(32);
+    let number = "74".repeat(32);
+    for (name, file) in [
+        ("string", format!(r#""{secret}""#)),
+        (
+            "number",
+            format!(r#"{{"address":"","publicKey":"","privateKey":{number}}}"#),
+        ),
+        (
+            "letters",
+            format!(r#"{{"address":"","publicKey":"","privateKey":"{secret}z"}}"#),
+        ),
+        ("field", format!(r#"{{"{secret}":1}}"#)),
+    ] {
+        let path = folder.path().join(name);
+        lattice_node::private_file::create(&path).unwrap();
+        std::fs::write(&path, file).unwrap();
+        let said = format!("{:#}", keys::load(&path).err().unwrap());
+        assert!(
+            !said.contains(&secret[..8]) && !said.contains(&number[..8]),
+            "{said}"
+        );
+    }
+}

@@ -62,9 +62,14 @@ pub fn load(path: &Path) -> Result<SigningAccount> {
     let mut bytes = Vec::new();
     file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 16 * 1024, "key file is too large");
-    let decoded: KeyFile = serde_json::from_slice(&bytes).context("invalid key file JSON")?;
+    let decoded: KeyFile = serde_json::from_slice(&bytes).map_err(|error| {
+        // What it says of a value would be the key.
+        let (line, column) = (error.line(), error.column());
+        anyhow::anyhow!("not a key file: see line {line}, column {column}")
+    })?;
     // Its length says which kind of key it is.
-    let private = hex::decode(&decoded.private_key).context("privateKey must be hex")?;
+    let private =
+        hex::decode(&decoded.private_key).map_err(|_| anyhow::anyhow!("privateKey must be hex"))?;
     let account = SigningAccount::from_private_key(&private)?;
     ensure!(
         account.public_key() == decoded.public_key,

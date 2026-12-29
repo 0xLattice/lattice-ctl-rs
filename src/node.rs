@@ -6,7 +6,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use lattice_mining::{authorization, is_private};
 use lattice_node::{
-    config::{FILE_NAME, Layer, Layout, MergedConfig, valid_fragment_name, write_durably},
+    config::{
+        FILE_NAME, FRAGMENTS_DIRECTORY, Layer, Layout, MergedConfig, valid_fragment_name,
+        write_durably,
+    },
     runtime::{creation, operator_config, tokens::Tokens},
     storage::{StorageDirectoryLock, StoreError, stopped_holds_blocks},
 };
@@ -36,6 +39,10 @@ pub struct Target {
 }
 impl Target {
     pub fn new(root: &Path, node: Option<String>, credential: Option<PathBuf>) -> Result<Self> {
+        ensure!(
+            node.is_none() || credential.is_some(),
+            "--node needs --token-file"
+        );
         Ok(Self {
             layout: Layout::new(std::path::absolute(root)?),
             node,
@@ -46,8 +53,8 @@ impl Target {
     fn stopped(&self) -> Result<StorageDirectoryLock> {
         let root = &self.layout.root;
         ensure!(
-            root.join(FILE_NAME).is_file(),
-            "{} is not a host's directory: it has no {FILE_NAME}",
+            root.join(FILE_NAME).is_file() || root.join(FRAGMENTS_DIRECTORY).is_dir(),
+            "{} is not a host's directory: it has no {FILE_NAME} and no {FRAGMENTS_DIRECTORY}",
             root.display()
         );
         match StorageDirectoryLock::acquire_soon(self.layout.storage()) {
@@ -379,7 +386,7 @@ impl Rpc {
         let answer = request.timeout(Duration::from_secs(5)).send().await.ok()?;
         match answer.status().as_u16() {
             502 | 504 => None,
-            503 => answer.json::<Value>().await.ok().map(|_| 503),
+            status @ 500.. => answer.json::<Value>().await.ok().map(|_| status),
             status => Some(status),
         }
     }

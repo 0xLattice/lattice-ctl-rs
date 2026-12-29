@@ -111,6 +111,10 @@ def main():
             # What another run, user or tool left there.
             for left in ('', '{"pid":1', json.dumps({'pid': 1+os.getppid(), 'birth': '1:1', 'executable': '/x'}), '1 launchd'):
                 (root/'run/mine.pid').write_text(left); assert 'not running' in host.lattice('mine', 'stop')
+            sleeper = subprocess.Popen(['sleep', '60']); beside = root/'run/mine-coordinator.pid'; beside.write_text(f'{sleeper.pid} sleep')
+            assert str(sleeper.pid) in host.lattice('mine', 'start', ok=False) and host.json('mine', 'status')['running']
+            sleeper.kill(); sleeper.wait()
+            assert not host.json('mine', 'status')['running']
             started = host.json('mine', 'start'); host.lattice('mine', 'start', ok=False)
             assert host.json('mine', 'status')['running']
             until = time.time()+60

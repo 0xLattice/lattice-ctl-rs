@@ -20,14 +20,14 @@ use std::{
 
 /// Run and operate a Lattice host, and sign transactions.
 #[derive(Parser)]
-#[command(name = "lattice", version)]
+#[command(name = "lattice", version = lattice_node::VERSION)]
 struct Cli {
     /// The host's directory.
     #[arg(long, global = true, default_value = ".")]
     root: PathBuf,
     /// Another node's operator listener, e.g. http://10.0.0.5:8090, instead
     /// of the node under --root.
-    #[arg(long, global = true, alias = "rpc", requires = "token_file")]
+    #[arg(long, global = true, alias = "rpc")]
     node: Option<String>,
     /// The file of the token for --node.
     #[arg(long, global = true, alias = "cookie")]
